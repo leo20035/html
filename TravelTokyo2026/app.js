@@ -2006,7 +2006,7 @@
           target="_blank"
           rel="noopener noreferrer"
         >
-          🔗 開啟官方行程資訊（26JTD19JXS 即時連結）
+          🔗 開啟官方行程資訊（即時最新連結）
         </a>
         <div id="officialLinkPreview" style="font-size:11px;color:#64748b;margin-top:6px;word-break:break-all;">
           連結格式：https://www.liontravel.com/html/meet/26/26jtd19jxs.htm?[點選當下24小時制時間]
