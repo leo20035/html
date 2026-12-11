@@ -2162,6 +2162,69 @@
     });
   }
 
+  // ==================== Unified Browser Tab Favicon (🗾) ====================
+  function applyUnifiedBrandFavicon() {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 64;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      // 繪製與網頁左上角 .brand-logo 相同的深藍漸層圓角底框
+      const grad = ctx.createLinearGradient(0, 0, 64, 64);
+      grad.addColorStop(0, "#1e3a8a");
+      grad.addColorStop(1, "#2563eb");
+      ctx.fillStyle = grad;
+
+      const r = 14;
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(64 - r, 0);
+      ctx.quadraticCurveTo(64, 0, 64, r);
+      ctx.lineTo(64, 64 - r);
+      ctx.quadraticCurveTo(64, 64, 64 - r, 64);
+      ctx.lineTo(r, 64);
+      ctx.quadraticCurveTo(0, 64, 0, 64 - r);
+      ctx.lineTo(0, r);
+      ctx.quadraticCurveTo(0, 0, r, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // 使用瀏覽器原生彩色圖示繪製相同的 🗾
+      ctx.font = "40px 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("🗾", 32, 34);
+
+      const pngDataUrl = canvas.toDataURL("image/png");
+      let link = document.getElementById("pageFavicon");
+      if (!link) {
+        link = document.createElement("link");
+        link.id = "pageFavicon";
+        document.head.appendChild(link);
+      }
+      link.rel = "icon";
+      link.type = "image/png";
+      link.href = pngDataUrl;
+
+      let appleLink = document.getElementById("appleTouchFavicon");
+      if (!appleLink) {
+        appleLink = document.createElement("link");
+        appleLink.id = "appleTouchFavicon";
+        appleLink.rel = "apple-touch-icon";
+        document.head.appendChild(appleLink);
+      }
+      appleLink.href = pngDataUrl;
+    } catch (_) {
+      // fallback to inline data:image/svg+xml in index.html
+    }
+  }
+
   // ==================== Bootstrap ====================
   function detectInitialDayOnEntry() {
     const ctx = getCurrentDateContext();
@@ -2179,6 +2242,7 @@
   }
 
   function init() {
+    applyUnifiedBrandFavicon();
     detectInitialDayOnEntry();
     initMarkers();
     renderDayTabs();
