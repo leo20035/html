@@ -1250,101 +1250,297 @@ html, body {
   transform: translateY(-1px);
 }
 
-/* Live Flight Status Box (Day Before / Day Of / Day After) */
-.flight-live-box {
-  margin-top: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: #f0fdf4;
-  border: 1.5px solid #86efac;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
+/* Live On-Screen Flight Status FIDS Dashboard (Day Before / Day Of / Day After) */
+.sidebar-flight-banner {
+  margin: 10px 12px 2px;
+  flex-shrink: 0;
 }
 
-.flight-live-header {
+.sidebar-flight-banner.hidden {
+  display: none;
+}
+
+.fids-board {
+  margin-top: 8px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1.5px solid #1e3a8a;
+  background: #0f172a;
+  color: #f8fafc;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.22);
+}
+
+.sidebar-flight-banner .fids-board {
+  margin-top: 0;
+}
+
+.fids-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  padding: 8px 12px;
+  background: linear-gradient(90deg, #1e293b 0%, #1e3a8a 100%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
   flex-wrap: wrap;
 }
 
-.flight-live-pill {
+.fids-flight-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+}
+
+.fids-window-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #bae6fd;
+}
+
+.fids-status-badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.fids-status-badge.ontime {
   background: #16a34a;
   color: #ffffff;
+}
+
+.fids-status-badge.boarding {
+  background: #0284c7;
+  color: #ffffff;
+  animation: pulseDot 1.6s infinite;
+}
+
+.fids-status-badge. airborne {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.fids-status-badge.airborne {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.fids-status-badge.arrived {
+  background: #7c3aed;
+  color: #ffffff;
+}
+
+.fids-status-badge.delayed {
+  background: #ea580c;
+  color: #ffffff;
+}
+
+.fids-status-badge.cancelled {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.fids-status-badge.scheduled {
+  background: #475569;
+  color: #f1f5f9;
+}
+
+.fids-body {
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.fids-route-row {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+
+.fids-airport-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.fids-airport-col.right {
+  text-align: right;
+  align-items: flex-end;
+}
+
+.fids-iata {
+  font-size: 20px;
+  font-weight: 800;
+  color: #38bdf8;
+  line-height: 1.1;
+}
+
+.fids-city {
   font-size: 11px;
-  font-weight: 700;
+  color: #94a3b8;
+  margin-top: 2px;
 }
 
-.flight-phase-text {
-  font-size: 12px;
-  color: #14532d;
-  font-weight: 600;
-  line-height: 1.45;
+.fids-time-main {
+  font-size: 14px;
+  font-weight: 800;
+  color: #ffffff;
+  margin-top: 4px;
 }
 
-.flight-adsb-status {
+.fids-time-main.changed {
+  color: #fb923c;
+}
+
+.fids-time-sched {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.fids-progress-mid {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 78px;
+  gap: 4px;
+}
+
+.fids-progress-track {
+  position: relative;
+  width: 78px;
+  height: 4px;
+  border-radius: 99px;
+  background: #334155;
+  overflow: hidden;
+}
+
+.fids-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #4ade80);
+  border-radius: 99px;
+  transition: width 0.4s ease;
+}
+
+.fids-plane-icon {
+  font-size: 13px;
+  color: #fde047;
+  line-height: 1;
+}
+
+.fids-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  padding: 7px 8px;
+}
+
+.fids-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fids-cell-label {
+  font-size: 10px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.fids-cell-val {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #fde047;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fids-telemetry-bar {
   font-size: 11.5px;
-  color: #334155;
-  background: rgba(255, 255, 255, 0.85);
-  border: 1px solid #bbf7d0;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.2);
   border-radius: 7px;
   padding: 6px 9px;
   line-height: 1.45;
 }
 
-.google-flight-btn {
+.fids-footer {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 9px 12px;
-  border-radius: 8px;
-  background: #1a73e8;
-  color: #ffffff !important;
-  text-decoration: none;
-  font-size: 13px;
-  font-weight: 700;
-  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.28);
-  transition: all 0.15s ease;
-}
-
-.google-flight-btn:hover {
-  background: #1557b0;
-}
-
-.flight-backup-links {
-  display: flex;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
-  align-items: center;
-  font-size: 11.5px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.22);
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
-.flight-sub-link {
+.fids-refresh-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.fids-refresh-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.fids-fallback-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  margin-top: 2px;
+}
+
+.fids-backup-link {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
-  color: #1e293b !important;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #e2e8f0 !important;
   text-decoration: none;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   font-family: inherit;
-  font-size: 11.5px;
 }
 
-.flight-sub-link:hover {
-  background: #f1f5f9;
+.fids-backup-link.google {
+  background: rgba(26, 115, 232, 0.32);
+  border-color: #60a5fa;
+  color: #ffffff !important;
+}
+
+.fids-backup-link:hover {
+  background: rgba(255, 255, 255, 0.22);
 }
 
 .flight-inactive-note {

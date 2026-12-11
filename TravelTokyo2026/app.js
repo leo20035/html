@@ -14,6 +14,12 @@
     todayIso: null,           // YYYY-MM-DD (進網頁當下日期)
     todayTripDay: null,       // 若處於旅遊期間 12/19~12/26 則為 1..8，否則為 null
 
+    // Live Flight Status State
+    liveFlightData: {},       // keyed by flight.id -> parsed live status object
+    flightRefreshTimerId: null,
+    flightFetchInFlight: false,
+    bannerCollapsed: false,
+
     // Geolocation State
     trackingEnabled: false,
     followUser: false,
@@ -1018,14 +1024,11 @@
         return win.active && (f.depAirportCode === place.code || f.arrAirportCode === place.code);
       });
 
-      const liveAirportBtnsHtml = activeFlightsForAirport
-        .map(
-          (f) => `
-          <a class="action-link-btn" style="background:#1a73e8;" href="${getGoogleFlightStatusUrl(f)}" target="_blank" rel="noopener noreferrer">
-            🔍 Google 即時狀態 (${escapeHtml(f.flightCode)})
-          </a>
-        `
-        )
+      const embeddedBoardsHtml = activeFlightsForAirport
+        .map((f) => {
+          const win = getFlightWindowStatus(f, dateCtx.isoDate);
+          return buildOnScreenFidsBoardHtml(f, win, dateCtx);
+        })
         .join("");
 
       bodyHtml = `
@@ -1033,13 +1036,13 @@
           <div>✈️ <strong>航班與集合資訊：</strong>${escapeHtml(place.flightNote || "")}</div>
           <div>📍 <strong>所在地區：</strong>${escapeHtml(place.region || "")}</div>
         </div>
+        ${embeddedBoardsHtml}
         <div class="detail-intro-box" style="border-left-color:#6366f1;">
           <div style="font-weight:700;color:#4338ca;margin-bottom:4px;">✈️ 機場說明</div>
           <div>${escapeHtml(place.intro || "")}</div>
         </div>
         <div class="detail-actions" style="flex-wrap:wrap;">
-          ${liveAirportBtnsHtml}
-          <a class="action-link-btn ${liveAirportBtnsHtml ? "secondary" : ""}" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+          <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
             🗺️ 在 Google Maps 開啟
           </a>
         </div>
@@ -1094,6 +1097,8 @@
         startLocationTracking({ flyToUser: false });
       });
     }
+
+    bindFidsBoardActions(wrapper);
   }
 
   // ==================== Place Selection ====================
@@ -1369,53 +1374,564 @@
     updateGpsStatusUI("idle", "自動定位已暫停");
   }
 
-  // ==================== Live ADS-B Signal Auxiliary Check ====================
-  async function checkOpenSkyLiveFlight(flight, statusContainerId) {
-    const el = document.getElementById(statusContainerId);
-    if (!el || !flight.icaoCallsign) return;
+  // ==================== Real-Time On-Screen Flight Status Engine ====================
+  function extractClockHHMM(timeStr, fallbackStr) {
+    if (!timeStr) return fallbackStr || "--:--";
+    const trimmed = String(timeStr).trim();
+    const m = trimmed.match(/(\d{1,2}:\d{2})/);
+    return m ? m[1].padStart(5, "0") : fallbackStr || "--:--";
+  }
 
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 6000) : null;
+  function classifyFlightStatus(rawStatusText, flight, nowDate, adsbInfo) {
+    const s = String(rawStatusText || "").trim();
+    const upper = s.toUpperCase();
 
-    try {
-      // 查詢台日間空域公開 ADS-B 即時航機訊號（輔助顯示；主要狀態以 Google 即時航班狀態為最優先）
-      const url = "https://opensky-network.org/api/states/all?lamin=22&lomin=119&lamax=38&lomax=143";
-      const resp = await fetch(url, controller ? { signal: controller.signal } : undefined);
-      if (timer) clearTimeout(timer);
-      if (!resp.ok) throw new Error("API unavailable");
+    const dep = new Date(flight.depIso);
+    const arr = new Date(flight.arrIso);
+    const totalMs = Math.max(1, arr.getTime() - dep.getTime());
+    const elapsedPct = Math.min(
+      96,
+      Math.max(5, Math.round(((nowDate.getTime() - dep.getTime()) / totalMs) * 100))
+    );
 
-      const json = await resp.json();
-      const states = Array.isArray(json.states) ? json.states : [];
-      const target = flight.icaoCallsign.toUpperCase();
-      const matched = states.find(
-        (s) => s && typeof s[1] === "string" && s[1].trim().toUpperCase() === target
-      );
+    if (adsbInfo && adsbInfo.inAir) {
+      return {
+        badgeText: s ? `✈️ ${s}（飛行中）` : "✈️ 空中飛行中 IN AIR",
+        badgeClass: "airborne",
+        progressPct: nowDate >= dep && nowDate <= arr ? elapsedPct : 55
+      };
+    }
+
+    if (/取消|CANCEL/.test(upper)) {
+      return { badgeText: `🔴 ${s}`, badgeClass: "cancelled", progressPct: 0 };
+    }
+    if (/抵達|到達|ARRIVED|LANDED/.test(upper)) {
+      return { badgeText: `🟣 ${s}`, badgeClass: "arrived", progressPct: 100 };
+    }
+    if (/出發|已飛|起飛|離站|DEPARTED|AIRBORNE/.test(upper)) {
+      return {
+        badgeText: `✈️ ${s}`,
+        badgeClass: "airborne",
+        progressPct: nowDate >= dep ? elapsedPct : 35
+      };
+    }
+    if (/登機|最後召集|BOARDING|FINAL CALL|GATE OPEN/.test(upper)) {
+      return { badgeText: `🔵 ${s}`, badgeClass: "boarding", progressPct: 10 };
+    }
+    if (/延誤|時間更改|晚分|DELAY|CHANGE|LATE/.test(upper)) {
+      return { badgeText: `🟠 ${s}`, badgeClass: "delayed", progressPct: 5 };
+    }
+    if (/準時|準點|ON TIME/.test(upper)) {
+      return { badgeText: `🟢 ${s}`, badgeClass: "ontime", progressPct: 4 };
+    }
+    if (s) {
+      return { badgeText: `🟢 ${s}`, badgeClass: "ontime", progressPct: 4 };
+    }
+
+    // 若機場即時檔尚未出現異動字串，依目前時間與表定時間推算預設畫面狀態
+    if (nowDate.getTime() > arr.getTime() + 15 * 60000) {
+      return { badgeText: "🟣 表定已抵達 SCHEDULED ARRIVED", badgeClass: "arrived", progressPct: 100 };
+    }
+    if (nowDate.getTime() >= dep.getTime() && nowDate.getTime() <= arr.getTime()) {
+      return { badgeText: "✈️ 表定飛行時段中 IN FLIGHT", badgeClass: "airborne", progressPct: elapsedPct };
+    }
+    if (dep.getTime() - nowDate.getTime() <= 180 * 60000 && dep.getTime() > nowDate.getTime()) {
+      return { badgeText: "🔵 報到／準備登機時段 CHECK-IN", badgeClass: "boarding", progressPct: 8 };
+    }
+    return { badgeText: "🟢 表定準點 SCHEDULED", badgeClass: "scheduled", progressPct: 0 };
+  }
+
+  // 解析桃園國際機場官方 a_flight_v4.txt CSV 內容，擷取 JX804 (出境 D) 與 JX801 (入境 A)
+  function parseTaoyuanFidsTxt(rawText, dateCtx) {
+    const results = {};
+    if (!rawText || typeof rawText !== "string") return results;
+
+    const lines = rawText.split(/\r?\n/);
+    const rowsByFlightCode = { JX804: [], JX801: [] };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const cols = line.split(",");
+      if (cols.length < 14) continue;
+
+      const terminal = (cols[0] || "").trim();
+      const direction = (cols[1] || "").trim().toUpperCase(); // D=出境, A=入境
+      const carrier = (cols[2] || "").trim().toUpperCase();
+      const flightNum = (cols[4] || "").trim().replace(/^0+/, "");
+
+      if (carrier !== "JX") continue;
+
+      const code = `JX${flightNum}`;
+      if (code === "JX804" && direction !== "D") continue;
+      if (code === "JX801" && direction !== "A") continue;
+      if (code !== "JX804" && code !== "JX801") continue;
+
+      const schedDateIso = (cols[6] || "").trim().replace(/\//g, "-");
+      const schedClock = extractClockHHMM(cols[7], "");
+      const estDateIso = (cols[8] || "").trim().replace(/\//g, "-");
+      const estClock = extractClockHHMM(cols[9], schedClock);
+      const gate = (cols[5] || "").trim();
+      const statusRaw = (cols[13] || "").trim();
+      const aircraft = (cols[14] || "").trim();
+      const baggage = cols.length > 18 ? (cols[18] || "").trim() : "";
+      const counter = cols.length > 19 ? (cols[19] || "").trim() : "";
+
+      rowsByFlightCode[code].push({
+        terminal: terminal ? `T${terminal} 第${terminal === "1" ? "一" : "二"}航廈` : "T1 第一航廈",
+        direction,
+        code,
+        gate,
+        schedDateIso,
+        schedClock,
+        estDateIso,
+        estClock,
+        statusRaw,
+        aircraft,
+        baggage,
+        counter
+      });
+    }
+
+    (DATA.tripInfo.flights || []).forEach((f) => {
+      const candidates = rowsByFlightCode[f.flightCode] || [];
+      if (candidates.length === 0) return;
+
+      // 優先嚴格比對行程航班當日 (2026-12-19 / 2026-12-26)
+      let matched = candidates.find((r) => r.schedDateIso === f.flightDate);
+      let isDemoSample = false;
+
+      // 若使用者透過 ?date=... 在非實際航班週預覽測試，取今日真實同班號即時資料作為畫面展示
+      if (!matched && dateCtx && dateCtx.isSimulated) {
+        matched = candidates[candidates.length - 1];
+        isDemoSample = true;
+      }
 
       if (matched) {
-        const lon = matched[5];
-        const lat = matched[6];
-        const baroAlt = matched[7] != null ? Math.round(matched[7]) : null;
-        const onGround = Boolean(matched[8]);
-        const velocityKmh = matched[9] != null ? Math.round(matched[9] * 3.6) : null;
+        results[f.id] = {
+          ...matched,
+          isDemoSample,
+          sourceName: "桃園國際機場官方即時航班 (FIDS)"
+        };
+      }
+    });
 
-        if (onGround) {
-          el.innerHTML = `📡 <strong>即時航機訊號 (${escapeHtml(target)})：</strong>地面滑行／停靠中｜請點選下方 <strong>Google 即時航班狀態</strong> 查看最新準點與登機門資訊。`;
-        } else {
-          el.innerHTML = `📡 <strong>即時航機訊號 (${escapeHtml(target)})：</strong>✈️ 空中飛行中${
-            baroAlt != null ? `｜高度約 ${baroAlt.toLocaleString()} 公尺` : ""
-          }${velocityKmh != null ? `｜時速約 ${velocityKmh} km/h` : ""}${
-            lat != null && lon != null ? `（座標 ${lat.toFixed(2)}, ${lon.toFixed(2)}）` : ""
-          }`;
+    return results;
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 5500) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(
+        url,
+        controller ? { ...options, signal: controller.signal } : options
+      );
+      if (timer) clearTimeout(timer);
+      return resp;
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    }
+  }
+
+  async function fetchTaoyuanOfficialFids(dateCtx) {
+    // 1. 優先讀取同網域 GitHub Actions 自動同步之 ./flight-status.json（無 CORS 限制且速度最快）
+    try {
+      const localResp = await fetchWithTimeout(`./flight-status.json?t=${Date.now()}`, {}, 3500);
+      if (localResp.ok) {
+        const json = await localResp.json();
+        if (json && json.updatedAt && json.flights) {
+          const ageMinutes = (Date.now() - new Date(json.updatedAt).getTime()) / 60000;
+          if (ageMinutes >= -5 && ageMinutes <= 35) {
+            const parsed = {};
+            (DATA.tripInfo.flights || []).forEach((f) => {
+              const rec = json.flights[f.flightCode];
+              if (rec && (rec.schedDateIso === f.flightDate || (dateCtx && dateCtx.isSimulated))) {
+                parsed[f.id] = {
+                  ...rec,
+                  isDemoSample: rec.schedDateIso !== f.flightDate,
+                  sourceName: "桃園機場官方即時資料 (GitHub 同步)"
+                };
+              }
+            });
+            if (Object.keys(parsed).length > 0) {
+              return parsed;
+            }
+          }
         }
-      } else {
-        el.innerHTML = `🔍 <strong>即時狀態來源：</strong>以 <strong>Google 航班狀態</strong> 為優先來源（點擊下方藍色按鈕可即時查看最新準點／延誤、航廈與登機門動態）。`;
       }
     } catch (_) {
-      if (timer) clearTimeout(timer);
-      if (el) {
-        el.innerHTML = `🔍 <strong>即時狀態來源：</strong>以 <strong>Google 航班狀態</strong> 為優先來源（點擊下方藍色按鈕可即時查看最新準點／延誤、航廈與登機門動態）。`;
+      // ignore if flight-status.json not generated yet
+    }
+
+    // 2. 前端直接抓取桃園國際機場官方 Open Data (a_flight_v4.txt，Big5 編碼解碼)
+    const tpeUrl = `https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt?t=${Date.now()}`;
+    const endpoints = [
+      tpeUrl,
+      `https://api.allorigins.win/raw?url=${encodeURIComponent(tpeUrl)}`,
+      `https://corsproxy.io/?${encodeURIComponent("https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt")}`
+    ];
+
+    for (let i = 0; i < endpoints.length; i++) {
+      try {
+        const resp = await fetchWithTimeout(endpoints[i], {}, 5500);
+        if (!resp.ok) continue;
+        const buf = await resp.arrayBuffer();
+        let decoded = "";
+        try {
+          decoded = new TextDecoder("big5").decode(buf);
+        } catch (_) {
+          decoded = new TextDecoder("utf-8").decode(buf);
+        }
+        if (decoded && decoded.includes("JX")) {
+          return parseTaoyuanFidsTxt(decoded, dateCtx);
+        }
+      } catch (_) {
+        // try next endpoint
       }
     }
+
+    return {};
+  }
+
+  async function fetchOpenSkyAirborneMap() {
+    const mapRes = {};
+    try {
+      const url = "https://opensky-network.org/api/states/all?lamin=22&lomin=119&lamax=38&lomax=143";
+      const resp = await fetchWithTimeout(url, {}, 5000);
+      if (!resp.ok) return mapRes;
+      const json = await resp.json();
+      const states = Array.isArray(json.states) ? json.states : [];
+
+      (DATA.tripInfo.flights || []).forEach((f) => {
+        if (!f.icaoCallsign) return;
+        const target = f.icaoCallsign.toUpperCase();
+        const s = states.find(
+          (row) => row && typeof row[1] === "string" && row[1].trim().toUpperCase() === target
+        );
+        if (s) {
+          mapRes[f.id] = {
+            inAir: !s[8],
+            onGround: Boolean(s[8]),
+            lng: s[5],
+            lat: s[6],
+            altitudeM: s[7] != null ? Math.round(s[7]) : null,
+            speedKmh: s[9] != null ? Math.round(s[9] * 3.6) : null
+          };
+        }
+      });
+    } catch (_) {
+      // ignore network error
+    }
+    return mapRes;
+  }
+
+  async function refreshAllLiveFlightStatuses() {
+    const dateCtx = getCurrentDateContext();
+    const activeFlights = (DATA.tripInfo.flights || []).filter(
+      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
+    );
+    if (activeFlights.length === 0 || state.flightFetchInFlight) {
+      renderSidebarLiveFlightBanner();
+      return;
+    }
+
+    state.flightFetchInFlight = true;
+    activeFlights.forEach((f) => {
+      if (!state.liveFlightData[f.id]) {
+        state.liveFlightData[f.id] = { loading: true };
+      } else {
+        state.liveFlightData[f.id].loading = true;
+      }
+    });
+    renderSidebarLiveFlightBanner();
+
+    const [fidsById, adsbById] = await Promise.all([
+      fetchTaoyuanOfficialFids(dateCtx),
+      fetchOpenSkyAirborneMap()
+    ]);
+
+    const now = new Date();
+    activeFlights.forEach((f) => {
+      const fids = fidsById[f.id] || null;
+      const adsb = adsbById[f.id] || null;
+      const schedDepDefault = extractClockHHMM(f.depTime, "--:--");
+      const schedArrDefault = extractClockHHMM(f.arrTime, "--:--");
+
+      let schedDepClock = schedDepDefault;
+      let estDepClock = schedDepDefault;
+      let schedArrClock = schedArrDefault;
+      let estArrClock = schedArrDefault;
+      let terminal = f.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2";
+      let gate = "待公布";
+      let counterOrBaggageLabel = f.depAirportCode === "TPE" ? "報到櫃台" : "抵達轉盤";
+      let counterOrBaggageVal = f.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布";
+      let aircraft = "星宇客機";
+      let rawStatusText = "";
+      let sourceName = "表定時刻自動推算（待機場公布即時異動）";
+      let isDemoSample = false;
+
+      if (fids) {
+        sourceName = fids.sourceName;
+        isDemoSample = Boolean(fids.isDemoSample);
+        rawStatusText = fids.statusRaw || "";
+        if (fids.aircraft) aircraft = fids.aircraft;
+        if (fids.gate) gate = fids.gate;
+
+        if (f.depAirportCode === "TPE") {
+          // 去程 JX804 (桃園出境)
+          terminal = fids.terminal || terminal;
+          schedDepClock = fids.schedClock || schedDepDefault;
+          estDepClock = fids.estClock || schedDepClock;
+          counterOrBaggageLabel = "桃園報到櫃台";
+          counterOrBaggageVal = fids.counter ? `${fids.counter} 櫃台` : "5 號櫃台";
+        } else {
+          // 回程 JX801 (成田起飛 -> 桃園入境)
+          terminal = `成田 T2 ➔ 桃機 ${fids.terminal ? fids.terminal.split(" ")[0] : "T1"}`;
+          schedArrClock = fids.schedClock || schedArrDefault;
+          estArrClock = fids.estClock || schedArrClock;
+          counterOrBaggageLabel = "桃機行李轉盤";
+          counterOrBaggageVal = fids.baggage ? `${fids.baggage} 號轉盤` : "待公布";
+        }
+      }
+
+      if (adsb && adsb.inAir && !fids) {
+        sourceName = "公開空域 ADS-B 即時航跡";
+      }
+
+      const classified = classifyFlightStatus(rawStatusText, f, dateCtx.now, adsb);
+
+      state.liveFlightData[f.id] = {
+        loading: false,
+        fetchedAt: now,
+        sourceName,
+        isDemoSample,
+        badgeText: classified.badgeText,
+        badgeClass: classified.badgeClass,
+        progressPct: classified.progressPct,
+        terminal,
+        gate,
+        counterOrBaggageLabel,
+        counterOrBaggageVal,
+        aircraft,
+        schedDepClock,
+        estDepClock,
+        schedArrClock,
+        estArrClock,
+        adsb
+      };
+    });
+
+    state.flightFetchInFlight = false;
+
+    // 同步更新畫面上所有可見的航班看板（左側主畫面看板、已開啟的航班彈窗、已開啟的機場資訊卡）
+    renderSidebarLiveFlightBanner();
+    const modal = document.getElementById("tripInfoModal");
+    if (modal && !modal.classList.contains("hidden")) {
+      renderTripInfoModal();
+    }
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && sel.category === "airport") {
+        renderDetailCard(sel);
+      }
+    }
+  }
+
+  function buildOnScreenFidsBoardHtml(flight, win, dateCtx) {
+    const live = state.liveFlightData[flight.id];
+    const schedDepDefault = extractClockHHMM(flight.depTime, "--:--");
+    const schedArrDefault = extractClockHHMM(flight.arrTime, "--:--");
+
+    const badgeClass = live && live.badgeClass ? live.badgeClass : "scheduled";
+    const badgeText =
+      live && !live.loading && live.badgeText
+        ? live.badgeText
+        : live && live.loading
+        ? "🔄 讀取即時狀態中..."
+        : "🟢 準備載入狀態";
+
+    const estDep = (live && live.estDepClock) || schedDepDefault;
+    const schedDep = (live && live.schedDepClock) || schedDepDefault;
+    const estArr = (live && live.estArrClock) || schedArrDefault;
+    const schedArr = (live && live.schedArrClock) || schedArrDefault;
+    const depChanged = estDep !== schedDep;
+    const arrChanged = estArr !== schedArr;
+    const pct = live && typeof live.progressPct === "number" ? live.progressPct : 0;
+
+    const terminal = (live && live.terminal) || (flight.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2");
+    const gate = (live && live.gate) || "待公布";
+    const cbLabel =
+      (live && live.counterOrBaggageLabel) || (flight.depAirportCode === "TPE" ? "報到櫃台" : "行李轉盤");
+    const cbVal =
+      (live && live.counterOrBaggageVal) || (flight.depAirportCode === "TPE" ? "5 號櫃台" : "待公布");
+    const aircraft = (live && live.aircraft) || "星宇客機";
+
+    const phaseDesc = describeFlightSchedulePhase(flight, dateCtx.now);
+    let telemetryLine = escapeHtml(phaseDesc);
+    if (live && live.adsb && live.adsb.inAir) {
+      telemetryLine = `📡 <strong>空中即時雷達 (${escapeHtml(flight.icaoCallsign)})：</strong>✈️ 飛行中${
+        live.adsb.altitudeM != null ? `｜高度 ${live.adsb.altitudeM.toLocaleString()} m` : ""
+      }${live.adsb.speedKmh != null ? `｜地速 ${live.adsb.speedKmh} km/h` : ""}`;
+    } else if (live && live.isDemoSample) {
+      telemetryLine = `🧪 <strong>日期預覽模式：</strong>因尚未到達 ${escapeHtml(
+        flight.flightDate
+      )}，目前畫面示範顯示今日桃園機場真實 <strong>${escapeHtml(flight.flightCode)}</strong> 即時看板資料。`;
+    }
+
+    const updatedStr =
+      live && live.fetchedAt
+        ? `${escapeHtml(live.sourceName)}｜${formatTimeHHMMSS(live.fetchedAt)} 更新`
+        : "正在連線取得機場即時航班動態...";
+
+    const googleUrl = getGoogleFlightStatusUrl(flight);
+    const starluxUrl = "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status";
+    const airportUrl =
+      flight.depAirportCode === "TPE"
+        ? "https://www.taoyuan-airport.com/flight_depart"
+        : "https://www.taoyuan-airport.com/flight_arrival";
+
+    return `
+      <div class="fids-board">
+        <div class="fids-topbar">
+          <div class="fids-flight-id">
+            <span>✈️ ${escapeHtml(flight.flightCode)}</span>
+            <span class="fids-window-tag">${escapeHtml(win.label)}</span>
+          </div>
+          <span class="fids-status-badge ${escapeHtml(badgeClass)}">${escapeHtml(badgeText)}</span>
+        </div>
+
+        <div class="fids-body">
+          <div class="fids-route-row">
+            <div class="fids-airport-col">
+              <div class="fids-iata">${escapeHtml(flight.depAirportCode)}</div>
+              <div class="fids-city">${flight.depAirportCode === "TPE" ? "台北桃園" : "東京成田"}</div>
+              <div class="fids-time-main ${depChanged ? "changed" : ""}">預計 ${escapeHtml(estDep)}</div>
+              <div class="fids-time-sched">表訂 ${escapeHtml(schedDep)}</div>
+            </div>
+
+            <div class="fids-progress-mid">
+              <span class="fids-plane-icon">✈</span>
+              <div class="fids-progress-track">
+                <div class="fids-progress-fill" style="width:${pct}%;"></div>
+              </div>
+              <span style="font-size:10px;color:#94a3b8;">${escapeHtml(flight.duration)}</span>
+            </div>
+
+            <div class="fids-airport-col right">
+              <div class="fids-iata">${escapeHtml(flight.arrAirportCode)}</div>
+              <div class="fids-city">${flight.arrAirportCode === "NRT" ? "東京成田" : "台北桃園"}</div>
+              <div class="fids-time-main ${arrChanged ? "changed" : ""}">預計 ${escapeHtml(estArr)}</div>
+              <div class="fids-time-sched">表訂 ${escapeHtml(schedArr)}</div>
+            </div>
+          </div>
+
+          <div class="fids-grid">
+            <div class="fids-cell">
+              <span class="fids-cell-label">航廈</span>
+              <span class="fids-cell-val" title="${escapeHtml(terminal)}">${escapeHtml(terminal)}</span>
+            </div>
+            <div class="fids-cell">
+              <span class="fids-cell-label">登機門 / 機門</span>
+              <span class="fids-cell-val">${escapeHtml(gate)}</span>
+            </div>
+            <div class="fids-cell">
+              <span class="fids-cell-label">${escapeHtml(cbLabel)}</span>
+              <span class="fids-cell-val" title="${escapeHtml(cbVal)}">${escapeHtml(cbVal)}</span>
+            </div>
+            <div class="fids-cell">
+              <span class="fids-cell-label">機型</span>
+              <span class="fids-cell-val" title="${escapeHtml(aircraft)}">${escapeHtml(aircraft)}</span>
+            </div>
+          </div>
+
+          <div class="fids-telemetry-bar">${telemetryLine}</div>
+
+          <div class="fids-fallback-links">
+            <span style="font-size:10.5px;color:#94a3b8;">備用外部核對連結：</span>
+            <a class="fids-backup-link google" href="${googleUrl}" target="_blank" rel="noopener noreferrer">
+              🔍 Google 航班狀態
+            </a>
+            <a class="fids-backup-link" href="${starluxUrl}" target="_blank" rel="noopener noreferrer">
+              ✈️ 星宇官網
+            </a>
+            <a class="fids-backup-link" href="${airportUrl}" target="_blank" rel="noopener noreferrer">
+              🏢 桃機看板
+            </a>
+          </div>
+
+          <div class="fids-footer">
+            <span>📡 ${updatedStr}</span>
+            <button type="button" class="fids-refresh-btn" data-refresh-fids="1">🔄 立即更新</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindFidsBoardActions(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-refresh-fids]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        refreshAllLiveFlightStatuses();
+      });
+    });
+  }
+
+  function renderSidebarLiveFlightBanner() {
+    const banner = document.getElementById("sidebarLiveFlightBanner");
+    if (!banner) return;
+
+    const dateCtx = getCurrentDateContext();
+    const activeFlights = (DATA.tripInfo.flights || []).filter(
+      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
+    );
+
+    if (activeFlights.length === 0) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+      return;
+    }
+
+    banner.classList.remove("hidden");
+
+    if (state.bannerCollapsed) {
+      const codes = activeFlights.map((f) => f.flightCode).join(" / ");
+      banner.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;background:#0f172a;color:#fff;padding:7px 12px;border-radius:10px;">
+          <span style="font-size:12px;font-weight:700;"><span class="header-live-dot"></span> ✈️ ${escapeHtml(codes)} 即時航班狀態看板</span>
+          <button type="button" class="fids-refresh-btn" id="expandFlightBannerBtn">▼ 展開看板</button>
+        </div>
+      `;
+      document.getElementById("expandFlightBannerBtn").addEventListener("click", () => {
+        state.bannerCollapsed = false;
+        renderSidebarLiveFlightBanner();
+      });
+      return;
+    }
+
+    const boardsHtml = activeFlights
+      .map((f) => {
+        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+        return buildOnScreenFidsBoardHtml(f, win, dateCtx);
+      })
+      .join("");
+
+    banner.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;padding:0 2px;">
+        <span style="font-size:11.5px;font-weight:800;color:#1e3a8a;">📡 即時航班動態（每 60 秒自動刷新）</span>
+        <button type="button" class="fit-btn" id="collapseFlightBannerBtn">▲ 收合看板</button>
+      </div>
+      ${boardsHtml}
+    `;
+
+    document.getElementById("collapseFlightBannerBtn").addEventListener("click", () => {
+      state.bannerCollapsed = true;
+      renderSidebarLiveFlightBanner();
+    });
+    bindFidsBoardActions(banner);
   }
 
   // ==================== Trip Info Modal ====================
@@ -1438,64 +1954,25 @@
     const dateCtx = getCurrentDateContext();
 
     const flightsHtml = info.flights
-      .map((f, idx) => {
+      .map((f) => {
         const win = getFlightWindowStatus(f, dateCtx.isoDate);
-        const googleUrl = getGoogleFlightStatusUrl(f);
-        const starluxUrl = "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status";
-        const flightAwareUrl = `https://www.flightaware.com/live/flight/${encodeURIComponent(
-          f.icaoCallsign || f.flightCode
-        )}`;
-        const adsbBoxId = `flight-adsb-box-${idx}`;
 
         let liveStatusSection = "";
         if (win.active) {
-          const phaseDesc = describeFlightSchedulePhase(f, dateCtx.now);
-          liveStatusSection = `
-            <div class="flight-live-box">
-              <div class="flight-live-header">
-                <span class="flight-live-pill">🟢 即時航班狀態開放中（${escapeHtml(win.label)}）</span>
-                <span style="font-size:11px;color:#15803d;font-weight:700;">優先來源：Google</span>
-              </div>
-              <div class="flight-phase-text">${escapeHtml(phaseDesc)}</div>
-              <div class="flight-adsb-status" id="${adsbBoxId}">
-                🔄 正在準備即時航班資訊（以 Google 航班狀態為最優先來源）...
-              </div>
-              <a
-                class="google-flight-btn"
-                href="${googleUrl}"
-                data-google-flight="${escapeHtml(f.flightCode)}"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                🔍 即時觀看 Google 航班狀態（${escapeHtml(f.flightCode)}・優先）
-              </a>
-              <div class="flight-backup-links">
-                <span style="color:#64748b;">其他輔助查詢：</span>
-                <button
-                  type="button"
-                  class="flight-sub-link"
-                  data-popup-google="${escapeHtml(f.flightCode)}"
-                >
-                  🪟 浮動小視窗看 Google 狀態
-                </button>
-                <a class="flight-sub-link" href="${starluxUrl}" target="_blank" rel="noopener noreferrer">
-                  ✈️ 星宇航空官網
-                </a>
-                <a class="flight-sub-link" href="${flightAwareUrl}" target="_blank" rel="noopener noreferrer">
-                  🛰️ FlightAware 航跡
-                </a>
-              </div>
-            </div>
-          `;
+          liveStatusSection = buildOnScreenFidsBoardHtml(f, win, dateCtx);
         } else {
           const winRange = Array.isArray(f.statusWindow)
             ? `${f.statusWindow[0]} ～ ${f.statusWindow[f.statusWindow.length - 1]}`
             : f.flightDate;
+          const googleUrl = getGoogleFlightStatusUrl(f);
           liveStatusSection = `
             <div class="flight-inactive-note">
-              ⏳ 即時航班狀態將於<strong>航班前一天、當天、後一天（${escapeHtml(
+              ⏳ 畫面即時航班狀態看板將於<strong>航班前一天、當天、後一天（${escapeHtml(
                 winRange
-              )}）</strong>自動開放觀看（以 Google 來源狀態為優先）。
+              )}）</strong>自動開啟顯示。<br/>
+              <a href="${googleUrl}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:none;">
+                🔍 備用：前往 Google 查看 ${escapeHtml(f.flightCode)} 航班資訊 ➔
+              </a>
             </div>
           `;
         }
@@ -1585,27 +2062,7 @@
       officialLinkEl.addEventListener("click", refreshOfficialHref);
     }
 
-    // 綁定 Google 航班狀態連結（點擊時確保帶上最新查詢，並支援浮動小視窗檢視）
-    body.querySelectorAll("[data-popup-google]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const code = btn.getAttribute("data-popup-google");
-        const url = `https://www.google.com/search?q=${encodeURIComponent(
-          code + " 航班狀態"
-        )}&hl=zh-TW`;
-        window.open(
-          url,
-          `googleFlight_${code}`,
-          "width=520,height=760,menubar=no,toolbar=no,location=yes,resizable=yes,scrollbars=yes"
-        );
-      });
-    });
-
-    // 若處於航班前一天、當天、後一天，啟動即時航機 ADS-B 輔助查詢
-    info.flights.forEach((f, idx) => {
-      if (getFlightWindowStatus(f, dateCtx.isoDate).active) {
-        checkOpenSkyLiveFlight(f, `flight-adsb-box-${idx}`);
-      }
-    });
+    bindFidsBoardActions(body);
   }
 
   // ==================== Event Bindings ====================
@@ -1693,6 +2150,7 @@
     // Trip Info Modal (每次開啟時即時依當下日期與時間重新渲染航班狀態與動態連結)
     const modal = document.getElementById("tripInfoModal");
     document.getElementById("openTripInfoBtn").addEventListener("click", () => {
+      refreshAllLiveFlightStatuses();
       renderTripInfoModal();
       modal.classList.remove("hidden");
     });
@@ -1733,6 +2191,12 @@
     refreshMapMarkers();
     fitVisibleJapanBounds();
     bindEvents();
+
+    // 若處於航班前一天、當天、後一天，立即在畫面上載入即時航班狀態看板，並每 60 秒自動刷新
+    refreshAllLiveFlightStatuses();
+    state.flightRefreshTimerId = setInterval(() => {
+      refreshAllLiveFlightStatuses();
+    }, 60000);
 
     // 若預設切到旅遊當天，將上方天數標籤列捲動至當天按鈕可見位置
     if (state.todayTripDay != null) {
