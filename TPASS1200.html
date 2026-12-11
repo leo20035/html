@@ -25,30 +25,30 @@
     @media (min-width: 640px) {
       #calendar-container {
         grid-template-columns: repeat(2, 1fr);
-        /* 螢幕較寬時每行2個月曆 */
+        /* 平板或半螢幕寬度時每行2個月曆 */
       }
     }
 
-    @media (min-width: 1280px) {
+    @media (min-width: 1200px) {
       #calendar-container {
         grid-template-columns: repeat(4, 1fr);
-        /* 更寬時每行4個月曆，跳過3個 */
+        /* 以 1080p (1920x1080) 為基準，每行4個月曆（跳過3個） */
       }
     }
 
-    @media (min-width: 1920px) {
+    @media (min-width: 2400px) {
       #calendar-container {
         grid-template-columns: repeat(6, 1fr);
         max-width: 2600px;
-        /* 大螢幕每行6個月曆 */
+        /* 2K (2560x1440) 以上大螢幕每行6個月曆（跳過5個） */
       }
     }
 
-    @media (min-width: 2520px) {
+    @media (min-width: 3200px) {
       #calendar-container {
         grid-template-columns: repeat(8, 1fr);
         max-width: 3600px;
-        /* 超寬螢幕每行8個月曆 */
+        /* 超寬螢幕或 4K (3840x2160) 每行8個月曆（跳過7個） */
       }
     }
 
