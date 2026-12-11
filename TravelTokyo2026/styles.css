@@ -229,10 +229,48 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   font-size: 11.5px;
   font-weight: 700;
   color: var(--text-secondary);
   margin-bottom: 6px;
+}
+
+.sidebar-top-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hide-menu-inline-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.15s ease;
+}
+
+.hide-menu-inline-btn:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.today-pill {
+  display: inline-block;
+  margin-left: 3px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #fde047;
+  color: #713f12;
+  font-size: 9.5px;
+  font-weight: 800;
+  vertical-align: middle;
 }
 
 .day-tabs {
@@ -887,6 +925,32 @@ html, body {
   border-color: #0284c7;
 }
 
+.map-ctrl-btn.menu-open-cta {
+  background: #1e3a8a;
+  color: #ffffff;
+  border-color: #1e40af;
+  box-shadow: 0 6px 18px rgba(30, 58, 138, 0.35);
+}
+
+.map-ctrl-btn.menu-open-cta:hover {
+  background: #1d4ed8;
+}
+
+/* Pure Map Mode (Menu Hidden) */
+.main-workspace.menu-hidden .sidebar-panel {
+  display: none !important;
+}
+
+.main-workspace.menu-hidden .map-section {
+  width: 100% !important;
+  height: 100% !important;
+  flex: 1 1 auto !important;
+}
+
+.main-workspace.menu-hidden .mobile-view-toggle {
+  display: none !important;
+}
+
 .map-legend {
   position: absolute;
   bottom: 22px;
@@ -1148,14 +1212,160 @@ html, body {
 .flight-row-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px 0;
+  gap: 5px;
+  padding: 10px 0;
   border-bottom: 1px dashed #cbd5e1;
 }
 
 .flight-row-card:last-child {
   border-bottom: none;
   padding-bottom: 0;
+}
+
+/* Official Lion Travel Link Card */
+.official-link-card {
+  background: linear-gradient(135deg, #eff6ff 0%, #eef2ff 100%);
+  border: 1.5px solid #93c5fd;
+}
+
+.official-itinerary-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #1d4ed8 0%, #1e3a8a 100%);
+  color: #ffffff !important;
+  text-decoration: none;
+  font-size: 13.5px;
+  font-weight: 700;
+  box-shadow: 0 3px 10px rgba(29, 78, 216, 0.25);
+  transition: all 0.16s ease;
+}
+
+.official-itinerary-btn:hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+}
+
+/* Live Flight Status Box (Day Before / Day Of / Day After) */
+.flight-live-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f0fdf4;
+  border: 1.5px solid #86efac;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.flight-live-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.flight-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #16a34a;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.flight-phase-text {
+  font-size: 12px;
+  color: #14532d;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.flight-adsb-status {
+  font-size: 11.5px;
+  color: #334155;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #bbf7d0;
+  border-radius: 7px;
+  padding: 6px 9px;
+  line-height: 1.45;
+}
+
+.google-flight-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #1a73e8;
+  color: #ffffff !important;
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.28);
+  transition: all 0.15s ease;
+}
+
+.google-flight-btn:hover {
+  background: #1557b0;
+}
+
+.flight-backup-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 11.5px;
+}
+
+.flight-sub-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #1e293b !important;
+  text-decoration: none;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.flight-sub-link:hover {
+  background: #f1f5f9;
+}
+
+.flight-inactive-note {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  color: #64748b;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.header-live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ade80;
+  box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.3);
+  animation: pulseDot 1.6s infinite;
 }
 
 /* Mobile View Switcher Button */

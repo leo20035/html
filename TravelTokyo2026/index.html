@@ -48,6 +48,9 @@
         <button type="button" class="header-btn" id="toggleAutoGpsBtn">
           🔄 10秒自動更新：開
         </button>
+        <button type="button" class="header-btn" id="toggleMenuHeaderBtn" title="隱藏或打開行程選單，切換純地圖模式">
+          🗺️ 純顯示地圖
+        </button>
         <button type="button" class="header-btn" id="openTripInfoBtn">
           📋 航班＆領隊
         </button>
@@ -60,8 +63,11 @@
       <aside class="sidebar-panel" aria-label="行程飯店與景點選單">
         <div class="controls-section">
           <div class="day-tabs-label">
-            <span>📅 選擇每日行程（飯店・景點・周邊超商）</span>
-            <button type="button" class="fit-btn" id="fitDayBoundsBtn">🗺️ 縮放至目前範圍</button>
+            <span>📅 選擇每日行程（飯店・景點・超商）</span>
+            <div class="sidebar-top-tools">
+              <button type="button" class="fit-btn" id="fitDayBoundsBtn">🗺️ 縮放範圍</button>
+              <button type="button" class="hide-menu-inline-btn" id="hideMenuSidebarBtn" title="隱藏選單，純顯示地圖">◀ 隱藏選單</button>
+            </div>
           </div>
 
           <!-- Day Tabs -->
@@ -103,6 +109,9 @@
 
         <!-- Floating Quick Map Buttons -->
         <div class="map-floating-controls">
+          <button type="button" class="map-ctrl-btn menu-toggle-fab" id="toggleMenuMapBtn" title="隱藏或打開行程選單，切換純地圖畫面">
+            ◀ 隱藏選單（純地圖）
+          </button>
           <button type="button" class="map-ctrl-btn" id="japanOverviewBtn" title="將地圖視角縮放至日本關東行程範圍">
             🗾 日本行程全覽
           </button>

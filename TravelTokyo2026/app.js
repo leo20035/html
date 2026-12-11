@@ -10,6 +10,9 @@
     selectedCategory: "all",  // "all" | "hotel" | "spot" | "store" | "airport"
     selectedPlaceId: null,
     syncMapFilter: true,
+    menuHidden: false,        // true = 純顯示地圖（隱藏選單）
+    todayIso: null,           // YYYY-MM-DD (進網頁當下日期)
+    todayTripDay: null,       // 若處於旅遊期間 12/19~12/26 則為 1..8，否則為 null
 
     // Geolocation State
     trackingEnabled: false,
@@ -129,6 +132,117 @@
   function formatTimeHHMMSS(date) {
     if (!date) return "--:--:--";
     return date.toTimeString().slice(0, 8);
+  }
+
+  // 取得目前本地日期（支援網址 ?date=YYYY-MM-DD 模擬測試特定日期，未帶參數則取真實當下系統日期）
+  function getCurrentDateContext() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const override = params.get("date");
+      if (override && /^\d{4}-\d{2}-\d{2}$/.test(override)) {
+        const parts = override.split("-").map(Number);
+        const now = new Date();
+        const simDate = new Date(
+          parts[0],
+          parts[1] - 1,
+          parts[2],
+          now.getHours(),
+          now.getMinutes(),
+          now.getSeconds(),
+          now.getMilliseconds()
+        );
+        return { now: simDate, isoDate: override, isSimulated: true };
+      }
+    } catch (_) {
+      // ignore URLSearchParams error
+    }
+    const now = new Date();
+    const yyyy = String(now.getFullYear());
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    return { now, isoDate: `${yyyy}-${mm}-${dd}`, isSimulated: false };
+  }
+
+  // 產生點選當下 24 小時制時間戳的官方行程說明會連結 (?YYYYMMDDHHmmssfff)
+  function buildOfficialLionTravelUrl(dateObj) {
+    const d = dateObj || new Date();
+    const YYYY = String(d.getFullYear());
+    const MM = String(d.getMonth() + 1).padStart(2, "0");
+    const DD = String(d.getDate()).padStart(2, "0");
+    const HH = String(d.getHours()).padStart(2, "0"); // 24 小時制 (00~23)
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    const fff = String(d.getMilliseconds()).padStart(3, "0");
+    const base =
+      (DATA.tripInfo && DATA.tripInfo.officialMeetBaseUrl) ||
+      "https://www.liontravel.com/html/meet/26/26jtd19jxs.htm";
+    return `${base}?${YYYY}${MM}${DD}${HH}${mm}${ss}${fff}`;
+  }
+
+  // 產生以 Google 為優先來源的即時航班狀態查詢網址
+  function getGoogleFlightStatusUrl(flight) {
+    const q = `${flight.flightCode} 航班狀態`;
+    return `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=zh-TW`;
+  }
+
+  // 判斷某航班在指定日期是否處於「前一天、當天、後一天」即時狀態開放期間
+  function getFlightWindowStatus(flight, isoDate) {
+    if (!Array.isArray(flight.statusWindow)) {
+      return { active: false, label: "" };
+    }
+    const idx = flight.statusWindow.indexOf(isoDate);
+    if (idx === -1) {
+      return { active: false, label: "" };
+    }
+    const labels = ["航班前一天", "航班當天", "航班後一天"];
+    return { active: true, windowIndex: idx, label: labels[idx] || "航班期間" };
+  }
+
+  // 根據當下時間與表定起降時間推算航班時程階段提示
+  function describeFlightSchedulePhase(flight, nowDate) {
+    const dep = new Date(flight.depIso);
+    const arr = new Date(flight.arrIso);
+    if (isNaN(dep.getTime()) || isNaN(arr.getTime())) {
+      return "請點擊下方 Google 即時航班狀態查看最新起降與登機門資訊";
+    }
+    const diffToDepMin = Math.round((dep.getTime() - nowDate.getTime()) / 60000);
+    const diffToArrMin = Math.round((arr.getTime() - nowDate.getTime()) / 60000);
+
+    if (diffToDepMin > 180) {
+      const hrs = Math.floor(diffToDepMin / 60);
+      const mins = diffToDepMin % 60;
+      return `🕒 距離表定起飛約 ${hrs} 小時 ${mins} 分｜點擊 Google 即時查詢準點與航廈動態`;
+    }
+    if (diffToDepMin > 0) {
+      return `🟡 即將起飛／報到登機時段（距表定起飛約 ${diffToDepMin} 分鐘）｜請以 Google 即時航班狀態確認最新登機門`;
+    }
+    if (diffToArrMin >= -15) {
+      return `✈️ 表定飛行時段中（預計 ${flight.arrTime} 抵達 ${flight.arrAirportCode}）｜可由 Google 查看即時預計抵達時間`;
+    }
+    return `🛬 已過表定抵達時間（${flight.arrTime}）｜可由 Google 即時航班狀態確認實際降落與航廈資訊`;
+  }
+
+  // 選單隱藏／打開切換（純顯示地圖模式）
+  function setMenuHidden(hidden) {
+    state.menuHidden = Boolean(hidden);
+    const ws = document.getElementById("mainWorkspace");
+    const headerBtn = document.getElementById("toggleMenuHeaderBtn");
+    const mapBtn = document.getElementById("toggleMenuMapBtn");
+
+    ws.classList.toggle("menu-hidden", state.menuHidden);
+
+    if (headerBtn) {
+      headerBtn.classList.toggle("active-toggle", state.menuHidden);
+      headerBtn.textContent = state.menuHidden ? "📋 打開選單" : "🗺️ 純顯示地圖";
+    }
+    if (mapBtn) {
+      mapBtn.classList.toggle("menu-open-cta", state.menuHidden);
+      mapBtn.textContent = state.menuHidden ? "📋 打開行程選單" : "◀ 隱藏選單（純地圖）";
+    }
+
+    map.invalidateSize();
+    setTimeout(() => map.invalidateSize(), 80);
+    setTimeout(() => map.invalidateSize(), 260);
   }
 
   function getGoogleMapsUrl(place, travelMode) {
@@ -482,9 +596,11 @@
 
     DATA.days.forEach((d) => {
       const active = Number(state.selectedDay) === d.day ? "active" : "";
+      const isToday = state.todayTripDay === d.day;
+      const todayBadge = isToday ? `<span class="today-pill">今日</span>` : "";
       html += `
         <button type="button" class="day-tab ${active}" data-day="${d.day}">
-          <span>Day ${d.day}</span>
+          <span>Day ${d.day}${todayBadge}</span>
           <span class="tab-sub">${escapeHtml(d.date)}</span>
         </button>
       `;
@@ -896,6 +1012,22 @@
 
     // 4. 機場資訊
     else if (place.category === "airport") {
+      const dateCtx = getCurrentDateContext();
+      const activeFlightsForAirport = (DATA.tripInfo.flights || []).filter((f) => {
+        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+        return win.active && (f.depAirportCode === place.code || f.arrAirportCode === place.code);
+      });
+
+      const liveAirportBtnsHtml = activeFlightsForAirport
+        .map(
+          (f) => `
+          <a class="action-link-btn" style="background:#1a73e8;" href="${getGoogleFlightStatusUrl(f)}" target="_blank" rel="noopener noreferrer">
+            🔍 Google 即時狀態 (${escapeHtml(f.flightCode)})
+          </a>
+        `
+        )
+        .join("");
+
       bodyHtml = `
         <div class="detail-meta-list">
           <div>✈️ <strong>航班與集合資訊：</strong>${escapeHtml(place.flightNote || "")}</div>
@@ -905,8 +1037,9 @@
           <div style="font-weight:700;color:#4338ca;margin-bottom:4px;">✈️ 機場說明</div>
           <div>${escapeHtml(place.intro || "")}</div>
         </div>
-        <div class="detail-actions">
-          <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+        <div class="detail-actions" style="flex-wrap:wrap;">
+          ${liveAirportBtnsHtml}
+          <a class="action-link-btn ${liveAirportBtnsHtml ? "secondary" : ""}" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
             🗺️ 在 Google Maps 開啟
           </a>
         </div>
@@ -1236,24 +1369,173 @@
     updateGpsStatusUI("idle", "自動定位已暫停");
   }
 
+  // ==================== Live ADS-B Signal Auxiliary Check ====================
+  async function checkOpenSkyLiveFlight(flight, statusContainerId) {
+    const el = document.getElementById(statusContainerId);
+    if (!el || !flight.icaoCallsign) return;
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 6000) : null;
+
+    try {
+      // 查詢台日間空域公開 ADS-B 即時航機訊號（輔助顯示；主要狀態以 Google 即時航班狀態為最優先）
+      const url = "https://opensky-network.org/api/states/all?lamin=22&lomin=119&lamax=38&lomax=143";
+      const resp = await fetch(url, controller ? { signal: controller.signal } : undefined);
+      if (timer) clearTimeout(timer);
+      if (!resp.ok) throw new Error("API unavailable");
+
+      const json = await resp.json();
+      const states = Array.isArray(json.states) ? json.states : [];
+      const target = flight.icaoCallsign.toUpperCase();
+      const matched = states.find(
+        (s) => s && typeof s[1] === "string" && s[1].trim().toUpperCase() === target
+      );
+
+      if (matched) {
+        const lon = matched[5];
+        const lat = matched[6];
+        const baroAlt = matched[7] != null ? Math.round(matched[7]) : null;
+        const onGround = Boolean(matched[8]);
+        const velocityKmh = matched[9] != null ? Math.round(matched[9] * 3.6) : null;
+
+        if (onGround) {
+          el.innerHTML = `📡 <strong>即時航機訊號 (${escapeHtml(target)})：</strong>地面滑行／停靠中｜請點選下方 <strong>Google 即時航班狀態</strong> 查看最新準點與登機門資訊。`;
+        } else {
+          el.innerHTML = `📡 <strong>即時航機訊號 (${escapeHtml(target)})：</strong>✈️ 空中飛行中${
+            baroAlt != null ? `｜高度約 ${baroAlt.toLocaleString()} 公尺` : ""
+          }${velocityKmh != null ? `｜時速約 ${velocityKmh} km/h` : ""}${
+            lat != null && lon != null ? `（座標 ${lat.toFixed(2)}, ${lon.toFixed(2)}）` : ""
+          }`;
+        }
+      } else {
+        el.innerHTML = `🔍 <strong>即時狀態來源：</strong>以 <strong>Google 航班狀態</strong> 為優先來源（點擊下方藍色按鈕可即時查看最新準點／延誤、航廈與登機門動態）。`;
+      }
+    } catch (_) {
+      if (timer) clearTimeout(timer);
+      if (el) {
+        el.innerHTML = `🔍 <strong>即時狀態來源：</strong>以 <strong>Google 航班狀態</strong> 為優先來源（點擊下方藍色按鈕可即時查看最新準點／延誤、航廈與登機門動態）。`;
+      }
+    }
+  }
+
   // ==================== Trip Info Modal ====================
+  function updateHeaderFlightBadge() {
+    const dateCtx = getCurrentDateContext();
+    const anyFlightLive = (DATA.tripInfo.flights || []).some(
+      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
+    );
+    const btn = document.getElementById("openTripInfoBtn");
+    if (btn) {
+      btn.innerHTML = anyFlightLive
+        ? `<span class="header-live-dot"></span> ✈️ 航班動態＆領隊`
+        : `📋 航班＆領隊`;
+    }
+  }
+
   function renderTripInfoModal() {
     const info = DATA.tripInfo;
     const body = document.getElementById("tripModalBody");
+    const dateCtx = getCurrentDateContext();
 
     const flightsHtml = info.flights
-      .map(
-        (f) => `
-        <div class="flight-row-card">
-          <div><span class="badge badge-airport">${escapeHtml(f.type)}</span> <strong>${escapeHtml(f.flightNo)}</strong>（飛行時間 ${escapeHtml(f.duration)}）</div>
-          <div>🛫 起飛：${escapeHtml(f.depTime)} — ${escapeHtml(f.depAirport)}</div>
-          <div>🛬 抵達：${escapeHtml(f.arrTime)} — ${escapeHtml(f.arrAirport)}</div>
-        </div>
-      `
-      )
+      .map((f, idx) => {
+        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+        const googleUrl = getGoogleFlightStatusUrl(f);
+        const starluxUrl = "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status";
+        const flightAwareUrl = `https://www.flightaware.com/live/flight/${encodeURIComponent(
+          f.icaoCallsign || f.flightCode
+        )}`;
+        const adsbBoxId = `flight-adsb-box-${idx}`;
+
+        let liveStatusSection = "";
+        if (win.active) {
+          const phaseDesc = describeFlightSchedulePhase(f, dateCtx.now);
+          liveStatusSection = `
+            <div class="flight-live-box">
+              <div class="flight-live-header">
+                <span class="flight-live-pill">🟢 即時航班狀態開放中（${escapeHtml(win.label)}）</span>
+                <span style="font-size:11px;color:#15803d;font-weight:700;">優先來源：Google</span>
+              </div>
+              <div class="flight-phase-text">${escapeHtml(phaseDesc)}</div>
+              <div class="flight-adsb-status" id="${adsbBoxId}">
+                🔄 正在準備即時航班資訊（以 Google 航班狀態為最優先來源）...
+              </div>
+              <a
+                class="google-flight-btn"
+                href="${googleUrl}"
+                data-google-flight="${escapeHtml(f.flightCode)}"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                🔍 即時觀看 Google 航班狀態（${escapeHtml(f.flightCode)}・優先）
+              </a>
+              <div class="flight-backup-links">
+                <span style="color:#64748b;">其他輔助查詢：</span>
+                <button
+                  type="button"
+                  class="flight-sub-link"
+                  data-popup-google="${escapeHtml(f.flightCode)}"
+                >
+                  🪟 浮動小視窗看 Google 狀態
+                </button>
+                <a class="flight-sub-link" href="${starluxUrl}" target="_blank" rel="noopener noreferrer">
+                  ✈️ 星宇航空官網
+                </a>
+                <a class="flight-sub-link" href="${flightAwareUrl}" target="_blank" rel="noopener noreferrer">
+                  🛰️ FlightAware 航跡
+                </a>
+              </div>
+            </div>
+          `;
+        } else {
+          const winRange = Array.isArray(f.statusWindow)
+            ? `${f.statusWindow[0]} ～ ${f.statusWindow[f.statusWindow.length - 1]}`
+            : f.flightDate;
+          liveStatusSection = `
+            <div class="flight-inactive-note">
+              ⏳ 即時航班狀態將於<strong>航班前一天、當天、後一天（${escapeHtml(
+                winRange
+              )}）</strong>自動開放觀看（以 Google 來源狀態為優先）。
+            </div>
+          `;
+        }
+
+        return `
+          <div class="flight-row-card">
+            <div>
+              <span class="badge badge-airport">${escapeHtml(f.type)}</span>
+              <strong>${escapeHtml(f.flightNo)}</strong>（飛行時間 ${escapeHtml(f.duration)}）
+            </div>
+            <div>🛫 起飛：${escapeHtml(f.depTime)} — ${escapeHtml(f.depAirport)}</div>
+            <div>🛬 抵達：${escapeHtml(f.arrTime)} — ${escapeHtml(f.arrAirport)}</div>
+            ${liveStatusSection}
+          </div>
+        `;
+      })
       .join("");
 
+    const initialOfficialUrl = buildOfficialLionTravelUrl(new Date());
+
     body.innerHTML = `
+      <div class="info-card official-link-card">
+        <h3>📘 官方說明會與完整行程資訊</h3>
+        <div style="font-size:12.5px;color:#334155;">
+          點選下方按鈕將自動帶入當下最新 24 小時制時間戳記，開啟雄獅旅遊官方線上說明會與行程表：
+        </div>
+        <a
+          id="officialItineraryLink"
+          class="official-itinerary-btn"
+          href="${escapeHtml(initialOfficialUrl)}"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          🔗 開啟官方行程資訊（26JTD19JXS 即時連結）
+        </a>
+        <div id="officialLinkPreview" style="font-size:11px;color:#64748b;margin-top:6px;word-break:break-all;">
+          連結格式：https://www.liontravel.com/html/meet/26/26jtd19jxs.htm?[點選當下24小時制時間]
+        </div>
+      </div>
+
       <div class="info-card">
         <h3>👤 領隊與緊急聯絡資訊</h3>
         <div><strong>領隊姓名：</strong>${escapeHtml(info.leader.name)}</div>
@@ -1283,6 +1565,47 @@
         </ul>
       </div>
     `;
+
+    // 綁定官方行程連結：在點選當下即時計算 24 小時制 YYYYMMDDHHmmssfff 時間戳記
+    const officialLinkEl = document.getElementById("officialItineraryLink");
+    const previewEl = document.getElementById("officialLinkPreview");
+    if (officialLinkEl) {
+      const refreshOfficialHref = () => {
+        const dynamicUrl = buildOfficialLionTravelUrl(new Date());
+        officialLinkEl.href = dynamicUrl;
+        if (previewEl) {
+          previewEl.textContent = `已更新點選時間連結：${dynamicUrl}`;
+        }
+      };
+      officialLinkEl.addEventListener("pointerdown", refreshOfficialHref);
+      officialLinkEl.addEventListener("mousedown", refreshOfficialHref);
+      officialLinkEl.addEventListener("touchstart", refreshOfficialHref, { passive: true });
+      officialLinkEl.addEventListener("focus", refreshOfficialHref);
+      officialLinkEl.addEventListener("contextmenu", refreshOfficialHref);
+      officialLinkEl.addEventListener("click", refreshOfficialHref);
+    }
+
+    // 綁定 Google 航班狀態連結（點擊時確保帶上最新查詢，並支援浮動小視窗檢視）
+    body.querySelectorAll("[data-popup-google]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.getAttribute("data-popup-google");
+        const url = `https://www.google.com/search?q=${encodeURIComponent(
+          code + " 航班狀態"
+        )}&hl=zh-TW`;
+        window.open(
+          url,
+          `googleFlight_${code}`,
+          "width=520,height=760,menubar=no,toolbar=no,location=yes,resizable=yes,scrollbars=yes"
+        );
+      });
+    });
+
+    // 若處於航班前一天、當天、後一天，啟動即時航機 ADS-B 輔助查詢
+    info.flights.forEach((f, idx) => {
+      if (getFlightWindowStatus(f, dateCtx.isoDate).active) {
+        checkOpenSkyLiveFlight(f, `flight-adsb-box-${idx}`);
+      }
+    });
   }
 
   // ==================== Event Bindings ====================
@@ -1349,6 +1672,16 @@
       }
     });
 
+    // Menu hide / open toggles (Pure Map Mode)
+    const handleToggleMenu = () => {
+      setMenuHidden(!state.menuHidden);
+    };
+    document.getElementById("toggleMenuHeaderBtn").addEventListener("click", handleToggleMenu);
+    document.getElementById("toggleMenuMapBtn").addEventListener("click", handleToggleMenu);
+    document.getElementById("hideMenuSidebarBtn").addEventListener("click", () => {
+      setMenuHidden(true);
+    });
+
     // Mobile expand/collapse map toggle
     document.getElementById("mobileExpandMapBtn").addEventListener("click", (e) => {
       const ws = document.getElementById("mainWorkspace");
@@ -1357,9 +1690,10 @@
       setTimeout(() => map.invalidateSize(), 240);
     });
 
-    // Trip Info Modal
+    // Trip Info Modal (每次開啟時即時依當下日期與時間重新渲染航班狀態與動態連結)
     const modal = document.getElementById("tripInfoModal");
     document.getElementById("openTripInfoBtn").addEventListener("click", () => {
+      renderTripInfoModal();
       modal.classList.remove("hidden");
     });
     document.getElementById("closeTripInfoBtn").addEventListener("click", () => {
@@ -1371,17 +1705,42 @@
   }
 
   // ==================== Bootstrap ====================
+  function detectInitialDayOnEntry() {
+    const ctx = getCurrentDateContext();
+    state.todayIso = ctx.isoDate;
+    const matched = DATA.days.find((d) => d.isoDate === ctx.isoDate);
+    if (matched) {
+      // 處於旅遊期間（2026/12/19 ～ 2026/12/26）：預設顯示當天行程畫面
+      state.todayTripDay = matched.day;
+      state.selectedDay = matched.day;
+    } else {
+      // 非旅遊期間：預設顯示全部行程
+      state.todayTripDay = null;
+      state.selectedDay = "all";
+    }
+  }
+
   function init() {
+    detectInitialDayOnEntry();
     initMarkers();
     renderDayTabs();
     renderDaySummary();
     renderQuickJumpOptions();
     renderCategoryCounts();
     renderPlacesList();
+    updateHeaderFlightBadge();
     renderTripInfoModal();
     refreshMapMarkers();
     fitVisibleJapanBounds();
     bindEvents();
+
+    // 若預設切到旅遊當天，將上方天數標籤列捲動至當天按鈕可見位置
+    if (state.todayTripDay != null) {
+      const activeTab = document.querySelector(`.day-tab[data-day="${state.todayTripDay}"]`);
+      if (activeTab) {
+        activeTab.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
+    }
 
     // 啟動每 10 秒自動更新定位（初次載入不強制把地圖從日本拉回台灣，保留日本行程視野）
     startLocationTracking({ flyToUser: false });

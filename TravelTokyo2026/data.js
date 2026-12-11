@@ -18,23 +18,44 @@ window.TRAVEL_DATA = {
       airlineTel: "(02) 2791-1199",
       escortTel: "第一航廈 0921-809-206（緊急調度 0932-365-795）"
     },
+    officialMeetBaseUrl: "https://www.liontravel.com/html/meet/26/26jtd19jxs.htm",
     flights: [
       {
+        id: "flight-jx804",
         type: "去程",
+        airline: "星宇航空",
+        flightCode: "JX804",
+        icaoCallsign: "SJX804",
         flightNo: "星宇航空 JX804",
+        flightDate: "2026-12-19",
+        statusWindow: ["2026-12-18", "2026-12-19", "2026-12-20"],
+        depIso: "2026-12-19T15:00:00+08:00",
+        arrIso: "2026-12-19T19:00:00+09:00",
         depTime: "2026/12/19 (六) 15:00",
         depAirport: "桃園國際機場 (TPE T1)",
+        depAirportCode: "TPE",
         arrTime: "2026/12/19 (六) 19:00",
         arrAirport: "東京成田機場 (NRT T2)",
+        arrAirportCode: "NRT",
         duration: "3 小時 00 分"
       },
       {
+        id: "flight-jx801",
         type: "回程",
+        airline: "星宇航空",
+        flightCode: "JX801",
+        icaoCallsign: "SJX801",
         flightNo: "星宇航空 JX801",
+        flightDate: "2026-12-26",
+        statusWindow: ["2026-12-25", "2026-12-26", "2026-12-27"],
+        depIso: "2026-12-26T13:40:00+09:00",
+        arrIso: "2026-12-26T16:45:00+08:00",
         depTime: "2026/12/26 (六) 13:40",
         depAirport: "東京成田機場 (NRT T2)",
+        depAirportCode: "NRT",
         arrTime: "2026/12/26 (六) 16:45",
         arrAirport: "桃園國際機場 (TPE T1)",
+        arrAirportCode: "TPE",
         duration: "4 小時 05 分"
       }
     ]
@@ -43,6 +64,7 @@ window.TRAVEL_DATA = {
   days: [
     {
       day: 1,
+      isoDate: "2026-12-19",
       date: "12/19 (六)",
       shortTitle: "桃園機場 ✈️ 東京成田 → 成田住宿",
       routeSummary: "台灣桃園國際機場 ✈️ 東京成田國際機場 → 成田地區飯店",
@@ -55,6 +77,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 2,
+      isoDate: "2026-12-20",
       date: "12/20 (日)",
       shortTitle: "水戶偕樂園・日光東照宮・中禪寺湖 → 鬼怒川溫泉",
       routeSummary: "飯店 → 水戶偕樂園 → 日光東照宮 → 奧日光中禪寺湖 → 鬼怒川溫泉鄉",
@@ -67,6 +90,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 3,
+      isoDate: "2026-12-21",
       date: "12/21 (一)",
       shortTitle: "伊香保石段街・水澤觀音寺・輕井澤 Outlet → 北輕井澤溫泉",
       routeSummary: "飯店 → 伊香保石階梯古街道＆神社 → 水澤觀音寺 → 輕井澤王子購物廣場 → 嬬戀高原溫泉",
@@ -79,6 +103,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 4,
+      isoDate: "2026-12-22",
       date: "12/22 (二)",
       shortTitle: "白絲瀑布・舊輕井澤・清里萌木之村・JR小海線 → 石和溫泉",
       routeSummary: "飯店 → 白絲瀑布 → 舊輕井澤銀座＆聖保羅教堂 → 萌木之村 → JR小海線高原列車 → 石和溫泉鄉",
@@ -91,6 +116,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 5,
+      isoDate: "2026-12-23",
       date: "12/23 (三)",
       shortTitle: "西湖合掌村・大石公園・淺間神社・忍野八海 → 富士五湖溫泉",
       routeSummary: "飯店 → 西湖里根場合掌村 → 河口湖大石公園 → 北口本宮富士淺間神社 → 忍野八海 → 富士五湖度假村",
@@ -103,6 +129,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 6,
+      isoDate: "2026-12-24",
       date: "12/24 (四)",
       shortTitle: "箱根大湧谷・蘆之湖海盜船・三島大吊橋・十國峠纜車 → 熱海溫泉",
       routeSummary: "飯店 → 箱根大湧谷 → 蘆之湖海盜船 → 三島大吊橋 → 十國峠斜面登山纜車 → 熱海海景溫泉飯店",
@@ -115,6 +142,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 7,
+      isoDate: "2026-12-25",
       date: "12/25 (五)",
       shortTitle: "小田原城・免稅店・台場 DiverCity → 東京品川住宿",
       routeSummary: "飯店 → 日本百大名城～小田原城址公園 → 免稅店 → 台場 DiverCity Tokyo Plaza → 東京萬豪酒店",
@@ -127,6 +155,7 @@ window.TRAVEL_DATA = {
     },
     {
       day: 8,
+      isoDate: "2026-12-26",
       date: "12/26 (六)",
       shortTitle: "自由活動建議景點 → 東京成田機場 ✈️ 桃園機場",
       routeSummary: "上午自由活動（建議：銀座 / 上野阿美橫町 / 成田山新勝寺）→ 東京成田國際機場 ✈️ 台灣桃園國際機場",
