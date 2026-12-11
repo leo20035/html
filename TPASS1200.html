@@ -36,6 +36,22 @@
       }
     }
 
+    @media (min-width: 1920px) {
+      #calendar-container {
+        grid-template-columns: repeat(6, 1fr);
+        max-width: 2600px;
+        /* 大螢幕每行6個月曆 */
+      }
+    }
+
+    @media (min-width: 2520px) {
+      #calendar-container {
+        grid-template-columns: repeat(8, 1fr);
+        max-width: 3600px;
+        /* 超寬螢幕每行8個月曆 */
+      }
+    }
+
     .month-calendar {
       background-color: #fff;
       border: 1px solid #ddd;
@@ -190,13 +206,29 @@
       border-radius: 4px;
       font-size: 1.1em;
     }
+
+    .period-text {
+      display: inline-flex;
+      text-align: left;
+    }
+
+    .period-dates {
+      display: flex;
+      flex-direction: column;
+    }
+
+    @media (min-width: 640px) {
+      .period-dates {
+        flex-direction: row;
+      }
+    }
   </style>
 </head>
 
 <body>
 
   <h1 style="text-align: center; color: #007bff;">基北北桃1200月票週期計算機</h1>
-  <p style="text-align: center; color: #666;">點擊日曆上的日期，即可計算並標示後續 16 個月票週期（每 30 天）</p>
+  <p style="text-align: center; color: #666;">點擊日曆上的日期，即可計算並標示後續 24 個月票週期（每 30 天）</p>
 
   <div id="calendar-container">
   </div>
@@ -210,7 +242,7 @@
     // 設定每張月票的有效天數
     const PERIOD_DAYS = 30;
     // 日曆顯示的月數
-    const MONTHS_TO_DISPLAY = 16;
+    const MONTHS_TO_DISPLAY = 24;
 
     // 週的名稱
     const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
@@ -323,12 +355,12 @@
       const container = $('#calendar-container');
       container.empty();
 
-      // 取得上個月的日期
+      // 取得前兩個月的日期
       const today = new Date();
-      const lastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+      const startMonth = new Date(today.getFullYear(), today.getMonth() - 2, 1);
 
       for (let i = 0; i < MONTHS_TO_DISPLAY; i++) {
-        const currentMonthDate = new Date(lastMonth.getFullYear(), lastMonth.getMonth() + i, 1);
+        const currentMonthDate = new Date(startMonth.getFullYear(), startMonth.getMonth() + i, 1);
         const calendarHtml = generateMonthCalendar(currentMonthDate);
         container.append(calendarHtml);
       }
@@ -350,7 +382,7 @@
       $('#selected-date-info').text(`月票啟用日：${startDateString}`);
       let infoHtml = '<ul>';
 
-      for (let i = 0; i < MONTHS_TO_DISPLAY; i++) { // 計算 14 個週期
+      for (let i = 0; i < MONTHS_TO_DISPLAY; i++) { // 計算 24 個週期
 
         // 週期結束日 (啟用日 + 29 天, 因為啟用日是第 1 天)
         let endDate = new Date(currentStartDate);
@@ -359,7 +391,15 @@
         const periodIndex = i % periodClasses.length; // 循環使用顏色
         const periodClass = periodClasses[periodIndex];
 
-        infoHtml += `<li class="${periodClass}">**週期 ${i + 1}**：從 ${formatDate(currentStartDate)} 啟用，至 ${formatDate(endDate)} 截止。</li>`;
+        infoHtml += `<li class="${periodClass}">
+          <div class="period-text">
+            <span class="period-label">**週期 ${i + 1}**：</span>
+            <span class="period-dates">
+              <span class="date-start">從 ${formatDate(currentStartDate)} 啟用，</span>
+              <span class="date-end">至 ${formatDate(endDate)} 截止。</span>
+            </span>
+          </div>
+        </li>`;
 
         // 標記該週期內的每一天
         let currentDate = new Date(currentStartDate);
