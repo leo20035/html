@@ -1,0 +1,103 @@
+name: Update Taoyuan Airport Flight Status (JX804 & JX801)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 於 12 月航班期間每 10 分鐘自動從桃園國際機場官方 Open Data 更新 flight-status.json
+    - cron: "*/10 * 17-27 12 *"
+
+permissions:
+  contents: write
+
+jobs:
+  sync-flight-status:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Taoyuan Airport Official FIDS (a_flight_v4.txt)
+        run: |
+          python3 - << 'EOF'
+          import json
+          import re
+          import urllib.request
+          from datetime import datetime, timezone
+
+          URL = "https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt"
+          req = urllib.request.Request(URL, headers={"User-Agent": "TravelTokyo2026-FlightSync/1.0"})
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              raw_bytes = resp.read()
+
+          text = raw_bytes.decode("big5", errors="ignore")
+          flights = {}
+
+          def fmt_clock(val):
+              m = re.search(r"(\d{1,2}:\d{2})", (val or "").strip())
+              return m.group(1).zfill(5) if m else ""
+
+          for line in text.splitlines():
+              cols = [c.strip() for c in line.split(",")]
+              if len(cols) < 14:
+                  continue
+              terminal, direction, carrier = cols[0], cols[1].upper(), cols[2].upper()
+              fnum = cols[4].lstrip("0")
+              if carrier != "JX":
+                  continue
+              code = f"JX{fnum}"
+              if code == "JX804" and direction != "D":
+                  continue
+              if code == "JX801" and direction != "A":
+                  continue
+              if code not in ("JX804", "JX801"):
+                  continue
+
+              sched_date = cols[6].replace("/", "-")
+              est_date = cols[8].replace("/", "-")
+              sched_clock = fmt_clock(cols[7])
+              est_clock = fmt_clock(cols[9]) or sched_clock
+
+              # 優先保留實際旅遊航班日 (2026-12-19 / 2026-12-26)，否則保留最新一筆供測試預覽
+              target_date = "2026-12-19" if code == "JX804" else "2026-12-26"
+              prev = flights.get(code)
+              if prev and prev.get("schedDateIso") == target_date and sched_date != target_date:
+                  continue
+
+              flights[code] = {
+                  "terminal": f"T{terminal} 第{'一' if terminal == '1' else '二'}航廈" if terminal else "T1 第一航廈",
+                  "direction": direction,
+                  "code": code,
+                  "gate": cols[5],
+                  "schedDateIso": sched_date,
+                  "schedClock": sched_clock,
+                  "estDateIso": est_date,
+                  "estClock": est_clock,
+                  "statusRaw": cols[13],
+                  "aircraft": cols[14] if len(cols) > 14 else "",
+                  "baggage": cols[18] if len(cols) > 18 else "",
+                  "counter": cols[19] if len(cols) > 19 else ""
+              }
+
+          payload = {
+              "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "source": "桃園國際機場官方即時航班資料 (a_flight_v4.txt)",
+              "flights": flights
+          }
+
+          # 支援 TravelTokyo2026 為儲存庫根目錄或子資料夾兩種結構
+          import os
+          out_path = "flight-status.json" if os.path.exists("index.html") else "TravelTokyo2026/flight-status.json"
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+          print("Updated", out_path, "with flights:", list(flights.keys()))
+          EOF
+
+      - name: Commit updated flight-status.json if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A flight-status.json TravelTokyo2026/flight-status.json 2>/dev/null || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: auto-update live flight status JSON"
+            git push
+          fi

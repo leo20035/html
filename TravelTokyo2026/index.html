@@ -45,15 +45,20 @@
       </div>
 
       <div class="header-actions">
-        <div class="gps-status-pill" title="GPS 定位每 10 秒自動更新一次">
+        <button
+          type="button"
+          class="gps-status-pill"
+          id="gpsStatusPill"
+          title="點選此處可立即重新取得目前位置（預設每 60 秒自動更新一次）"
+        >
           <span class="gps-dot" id="gpsDot"></span>
           <span id="gpsStatusText">準備開啟定位...</span>
-        </div>
+        </button>
         <button type="button" class="header-btn primary" id="locateMeHeaderBtn">
           📍 定位我的位置
         </button>
         <button type="button" class="header-btn" id="toggleAutoGpsBtn">
-          🔄 10秒自動更新：開
+          🔄 60秒自動更新：開
         </button>
         <button type="button" class="header-btn" id="toggleMenuHeaderBtn" title="隱藏或打開行程選單，切換純地圖模式">
           🗺️ 純顯示地圖
@@ -128,7 +133,7 @@
           <button type="button" class="map-ctrl-btn" id="locateMeMapBtn" title="立即定位並飛往我的目前位置">
             📍 飛往我的位置
           </button>
-          <button type="button" class="map-ctrl-btn" id="followUserBtn" title="開啟後地圖視角會隨每 10 秒定位自動跟隨移動">
+          <button type="button" class="map-ctrl-btn" id="followUserBtn" title="開啟後地圖視角會隨每 60 秒定位自動跟隨移動">
             🎯 視角跟隨定位
           </button>
           <button type="button" class="map-ctrl-btn mobile-view-toggle" id="mobileExpandMapBtn">

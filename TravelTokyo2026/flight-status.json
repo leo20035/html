@@ -1,0 +1,5 @@
+{
+  "updatedAt": "2026-01-01T00:00:00Z",
+  "note": "此檔案於 GitHub Actions 啟用後會在航班期間自動由桃園國際機場官方 Open Data 更新；若未啟用 Actions，前端網頁亦會自動直接連線抓取即時資料。",
+  "flights": {}
+}
