@@ -20,6 +20,12 @@
     flightFetchInFlight: false,
     bannerCollapsed: false,
 
+    // Live Spot & Hotel Weather State (Open-Meteo JMA + ECMWF)
+    weatherByPlaceId: {},     // keyed by place.id -> raw Open-Meteo forecast payload + fetchedAt
+    weatherFetchedAt: null,
+    weatherFetchInFlight: false,
+    weatherRefreshTimerId: null,
+
     // Geolocation State
     trackingEnabled: false,
     followUser: false,
@@ -357,6 +363,7 @@
           <span class="badge badge-day">${escapeHtml(place.tag || dayBadge)}</span>
           <div class="popup-title">${escapeHtml(place.name)}</div>
           <div style="font-size:11.5px;color:#64748b;">📍 ${escapeHtml(place.region || "")}</div>
+          <div id="popup-weather-slot">${buildPopupWeatherHtml(place)}</div>
           <div class="popup-section">
             <strong>📖 景點介紹：</strong><br/>
             ${escapeHtml(place.intro)}
@@ -378,6 +385,7 @@
           ${place.isOnsen ? `<span class="badge badge-onsen">♨️ 溫泉飯店</span>` : ""}
           <div class="popup-title">${escapeHtml(place.name)}</div>
           <div style="font-size:12px;color:#475569;font-weight:600;">${escapeHtml(place.zhName || "")}</div>
+          <div id="popup-weather-slot">${buildPopupWeatherHtml(place)}</div>
           <div class="popup-section">
             <strong>🛎️ 飯店主要設施：</strong>
             <div class="popup-facilities-tags">${tagsHtml}</div>
@@ -622,6 +630,7 @@
         renderQuickJumpOptions();
         renderCategoryCounts();
         renderPlacesList();
+        refreshWeatherUIInDOM();
         refreshMapMarkers();
         fitVisibleJapanBounds();
       });
@@ -725,6 +734,7 @@
         state.selectedCategory = btn.getAttribute("data-cat");
         renderCategoryCounts();
         renderPlacesList();
+        refreshWeatherUIInDOM();
         refreshMapMarkers();
       });
     });
@@ -795,7 +805,7 @@
           subDesc = `${place.walkBadge || ""}｜${place.hours || ""}`;
         }
 
-        // Distance mini tags for convenience stores / supermarkets
+        // Distance mini tags for convenience stores / supermarkets, or Weather mini badge for spots / hotels
         let distTagsHtml = "";
         if (place.category === "cvs" || place.category === "supermarket") {
           const hotel = getPairedHotel(place);
@@ -810,6 +820,12 @@
               <span class="mini-dist-tag gps" data-live-store-id="${place.id}">
                 📍 距目前 ${state.userLocation ? escapeHtml(formatDistance(uDist)) : "待定位"}
               </span>
+            </div>
+          `;
+        } else if (place.category === "spot" || place.category === "hotel") {
+          distTagsHtml = `
+            <div class="place-card-dist-row" data-weather-badge-slot="${place.id}">
+              ${buildMiniWeatherBadgeHtml(place)}
             </div>
           `;
         }
@@ -863,6 +879,7 @@
         : "";
 
       bodyHtml = `
+        <div id="detail-weather-slot">${buildDetailWeatherCardHtml(place)}</div>
         ${photoHtml}
         <div class="detail-meta-list">
           <div>📍 <strong>所在地區：</strong>${escapeHtml(place.region || "關東地區")}</div>
@@ -930,6 +947,7 @@
           : "";
 
       bodyHtml = `
+        <div id="detail-weather-slot">${buildDetailWeatherCardHtml(place)}</div>
         <div class="detail-meta-list">
           <div>📍 <strong>地址：</strong>${escapeHtml(place.address)}</div>
           <div>📞 <strong>電話：</strong><a href="tel:${escapeHtml(place.tel)}">${escapeHtml(place.tel)}</a></div>
@@ -1099,6 +1117,12 @@
     }
 
     bindFidsBoardActions(wrapper);
+    bindWeatherCardActions(wrapper, place);
+
+    // 若該景點或飯店尚未取得氣象資料，立即單點補抓
+    if ((place.category === "spot" || place.category === "hotel") && !state.weatherByPlaceId[place.id]) {
+      fetchSinglePlaceWeather(place);
+    }
   }
 
   // ==================== Place Selection ====================
@@ -1372,6 +1396,491 @@
       state.countdownTimerId = null;
     }
     updateGpsStatusUI("idle", "自動定位已暫停");
+  }
+
+  // ==================== Real-Time Local Weather Engine (Open-Meteo JMA + ECMWF) ====================
+  function getWmoWeatherInfo(code) {
+    const c = Number(code);
+    switch (c) {
+      case 0:
+        return { icon: "☀️", text: "晴朗", isSnow: false };
+      case 1:
+        return { icon: "🌤️", text: "大致晴朗", isSnow: false };
+      case 2:
+        return { icon: "⛅", text: "晴時多雲", isSnow: false };
+      case 3:
+        return { icon: "☁️", text: "陰天", isSnow: false };
+      case 45:
+      case 48:
+        return { icon: "🌫️", text: "有霧", isSnow: false };
+      case 51:
+      case 53:
+      case 55:
+        return { icon: "🌦️", text: "毛毛雨", isSnow: false };
+      case 56:
+      case 57:
+        return { icon: "🌨️", text: "凍毛毛雨", isSnow: true };
+      case 61:
+        return { icon: "🌧️", text: "小雨", isSnow: false };
+      case 63:
+        return { icon: "🌧️", text: "中雨", isSnow: false };
+      case 65:
+        return { icon: "🌧️", text: "大雨", isSnow: false };
+      case 66:
+      case 67:
+        return { icon: "🌨️", text: "凍雨", isSnow: true };
+      case 71:
+        return { icon: "❄️", text: "小雪", isSnow: true };
+      case 73:
+        return { icon: "❄️", text: "中雪", isSnow: true };
+      case 75:
+        return { icon: "❄️", text: "大雪", isSnow: true };
+      case 77:
+        return { icon: "❄️", text: "雪粒", isSnow: true };
+      case 80:
+      case 81:
+      case 82:
+        return { icon: "🌦️", text: "短暫陣雨", isSnow: false };
+      case 85:
+      case 86:
+        return { icon: "🌨️", text: "陣雪", isSnow: true };
+      case 95:
+      case 96:
+      case 99:
+        return { icon: "⛈️", text: "雷陣雨", isSnow: false };
+      default:
+        return { icon: "🌤️", text: "多雲時晴", isSnow: false };
+    }
+  }
+
+  function getTargetDayInfoForPlace(place) {
+    let dayNum = place.primaryDay || 1;
+    if (
+      state.selectedDay !== "all" &&
+      Array.isArray(place.days) &&
+      place.days.includes(Number(state.selectedDay))
+    ) {
+      dayNum = Number(state.selectedDay);
+    }
+    const dayObj = dayByNum.get(dayNum);
+    return {
+      dayNum,
+      isoDate: dayObj ? dayObj.isoDate : "2026-12-19",
+      dateLabel: dayObj ? dayObj.date : `Day ${dayNum}`
+    };
+  }
+
+  function addOneDayIso(isoDate) {
+    const parts = isoDate.split("-").map(Number);
+    const dt = new Date(parts[0], parts[1] - 1, parts[2] + 1);
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, "0");
+    const d = String(dt.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function resolvePlaceForecastSummary(place) {
+    const raw = state.weatherByPlaceId[place.id];
+    if (!raw || !raw.daily || !Array.isArray(raw.daily.time) || raw.daily.time.length === 0) {
+      return null;
+    }
+
+    const target = getTargetDayInfoForPlace(place);
+    const dateCtx = getCurrentDateContext();
+
+    let dayIdx = raw.daily.time.indexOf(target.isoDate);
+    let isTripDateForecast = true;
+
+    if (dayIdx === -1) {
+      isTripDateForecast = false;
+      // 若已超過行程日期範圍（例如未來年份瀏覽），自動回退至今日當地預報
+      dayIdx = raw.daily.time.indexOf(dateCtx.isoDate);
+      if (dayIdx === -1) {
+        dayIdx = Math.min(2, raw.daily.time.length - 1);
+      }
+    }
+
+    const activeIso = raw.daily.time[dayIdx];
+    const wmo = getWmoWeatherInfo(raw.daily.weather_code ? raw.daily.weather_code[dayIdx] : 1);
+    const tMax = raw.daily.temperature_2m_max ? raw.daily.temperature_2m_max[dayIdx] : null;
+    const tMin = raw.daily.temperature_2m_min ? raw.daily.temperature_2m_min[dayIdx] : null;
+    const appMax = raw.daily.apparent_temperature_max
+      ? raw.daily.apparent_temperature_max[dayIdx]
+      : null;
+    const appMin = raw.daily.apparent_temperature_min
+      ? raw.daily.apparent_temperature_min[dayIdx]
+      : null;
+    const pop =
+      raw.daily.precipitation_probability_max &&
+      raw.daily.precipitation_probability_max[dayIdx] != null
+        ? raw.daily.precipitation_probability_max[dayIdx]
+        : 0;
+    const snowCm =
+      raw.daily.snowfall_sum && raw.daily.snowfall_sum[dayIdx] != null
+        ? raw.daily.snowfall_sum[dayIdx]
+        : 0;
+    const windMax =
+      raw.daily.wind_speed_10m_max && raw.daily.wind_speed_10m_max[dayIdx] != null
+        ? raw.daily.wind_speed_10m_max[dayIdx]
+        : null;
+
+    // 擷取三個關鍵時段分時預報（景點：上午09:00 / 下午14:00 / 傍晚18:00；飯店：入住16:00 / 夜間20:00 / 隔晨08:00）
+    const periods = [];
+    if (raw.hourly && Array.isArray(raw.hourly.time)) {
+      const nextIso = addOneDayIso(activeIso);
+      const checkpoints =
+        place.category === "hotel"
+          ? [
+              { label: "入住 16:00", timeKey: `${activeIso}T16:00` },
+              { label: "夜間 20:00", timeKey: `${activeIso}T20:00` },
+              { label: "隔晨 08:00", timeKey: `${nextIso}T08:00`, fallbackKey: `${activeIso}T08:00` }
+            ]
+          : [
+              { label: "上午 09:00", timeKey: `${activeIso}T09:00` },
+              { label: "下午 14:00", timeKey: `${activeIso}T14:00` },
+              { label: "傍晚 18:00", timeKey: `${activeIso}T18:00` }
+            ];
+
+      checkpoints.forEach((cp) => {
+        let hIdx = raw.hourly.time.indexOf(cp.timeKey);
+        if (hIdx === -1 && cp.fallbackKey) {
+          hIdx = raw.hourly.time.indexOf(cp.fallbackKey);
+        }
+        if (hIdx !== -1) {
+          const hw = getWmoWeatherInfo(
+            raw.hourly.weather_code ? raw.hourly.weather_code[hIdx] : 1
+          );
+          const ht =
+            raw.hourly.temperature_2m && raw.hourly.temperature_2m[hIdx] != null
+              ? `${Math.round(raw.hourly.temperature_2m[hIdx])}°C`
+              : "--";
+          const hp =
+            raw.hourly.precipitation_probability &&
+            raw.hourly.precipitation_probability[hIdx] != null
+              ? raw.hourly.precipitation_probability[hIdx]
+              : 0;
+          periods.push({
+            label: cp.label,
+            icon: hw.icon,
+            tempStr: ht,
+            popStr: `💧${hp}%`
+          });
+        }
+      });
+    }
+
+    // 目前當地即時實況
+    let currentSummary = null;
+    if (raw.current && raw.current.temperature_2m != null) {
+      const cw = getWmoWeatherInfo(raw.current.weather_code);
+      currentSummary = {
+        icon: cw.icon,
+        text: cw.text,
+        temp: Math.round(raw.current.temperature_2m * 10) / 10,
+        apparent:
+          raw.current.apparent_temperature != null
+            ? Math.round(raw.current.apparent_temperature * 10) / 10
+            : null,
+        humidity: raw.current.relative_humidity_2m,
+        wind: raw.current.wind_speed_10m != null ? Math.round(raw.current.wind_speed_10m) : null
+      };
+    }
+
+    const isToday = activeIso === dateCtx.isoDate;
+    const headerLabel = isTripDateForecast
+      ? isToday
+        ? `今日當地天氣預報（${target.dateLabel}）`
+        : `行程當日當地預報（Day ${target.dayNum}・${target.dateLabel}）`
+      : `當地最新天氣預報（${activeIso.slice(5).replace("-", "/")}）`;
+
+    const shortDateTag = isTripDateForecast
+      ? target.dateLabel.split(" ")[0]
+      : activeIso.slice(5).replace("-", "/");
+
+    return {
+      headerLabel,
+      shortDateTag,
+      wmo,
+      tMax: tMax != null ? Math.round(tMax) : null,
+      tMin: tMin != null ? Math.round(tMin) : null,
+      appMax: appMax != null ? Math.round(appMax) : null,
+      appMin: appMin != null ? Math.round(appMin) : null,
+      pop,
+      snowCm: Math.round(snowCm * 10) / 10,
+      windMax: windMax != null ? Math.round(windMax) : null,
+      elevation: raw.elevation != null ? Math.round(raw.elevation) : null,
+      periods,
+      current: currentSummary,
+      fetchedAt: raw.fetchedAt
+    };
+  }
+
+  function buildClothingAdvice(summary) {
+    if (!summary) return "";
+    const tips = [];
+    const tMin = summary.tMin != null ? summary.tMin : 5;
+    if (summary.snowCm > 0 || summary.wmo.isSnow) {
+      tips.push("❄️ 預報有降雪機會，請穿著防滑保暖鞋靴並備妥手套、毛帽");
+    } else if (tMin <= 0) {
+      tips.push("🧣 氣溫達冰點上下，建議厚羽絨外套＋發熱衣、圍巾手套與暖暖包");
+    } else if (tMin <= 6) {
+      tips.push("🧥 早晚寒冷，建議保暖大衣或羽絨衣搭配洋蔥式穿法（室內暖氣強）");
+    } else {
+      tips.push("👕 氣溫偏涼舒適，建議長袖毛衣搭配防風保暖外套");
+    }
+
+    if (summary.pop >= 40 && !summary.wmo.isSnow) {
+      tips.push(`☔ 降雨機率 ${summary.pop}%，建議隨身攜帶摺疊傘`);
+    }
+    return tips.join("；") + "。";
+  }
+
+  function buildMiniWeatherBadgeHtml(place) {
+    const s = resolvePlaceForecastSummary(place);
+    if (!s || s.tMin == null || s.tMax == null) {
+      return `<span class="mini-weather-tag">🌤️ 當地氣象載入中...</span>`;
+    }
+    const snowClass = s.snowCm > 0 || s.wmo.isSnow ? "snow" : "";
+    return `
+      <span class="mini-weather-tag ${snowClass}">
+        ${s.wmo.icon} ${escapeHtml(s.shortDateTag)} ${escapeHtml(s.wmo.text)} ${s.tMin}°~${s.tMax}°C ｜ 💧${s.pop}%
+      </span>
+    `;
+  }
+
+  function buildPopupWeatherHtml(place) {
+    const s = resolvePlaceForecastSummary(place);
+    if (!s || s.tMin == null || s.tMax == null) {
+      return `<div class="popup-weather-box">🌤️ 正在取得當地即時天氣預報...</div>`;
+    }
+    const nowPart = s.current ? `｜目前實況 ${s.current.temp}°C ${s.current.icon}` : "";
+    return `
+      <div class="popup-weather-box">
+        <strong>${s.wmo.icon} ${escapeHtml(s.shortDateTag)} 預報：${s.tMin}°C ～ ${s.tMax}°C（${escapeHtml(
+      s.wmo.text
+    )}）</strong><br/>
+        💧 降雨機率 ${s.pop}%${s.snowCm > 0 ? `｜❄️ 降雪 ${s.snowCm}cm` : ""}${escapeHtml(nowPart)}
+      </div>
+    `;
+  }
+
+  function buildDetailWeatherCardHtml(place) {
+    const s = resolvePlaceForecastSummary(place);
+    if (!s || s.tMin == null || s.tMax == null) {
+      return `
+        <div class="weather-card">
+          <div class="weather-card-header">
+            <span class="weather-card-title">🌤️ 當日當地天氣預報</span>
+            <span class="weather-source-tag">日本氣象廳 JMA / ECMWF</span>
+          </div>
+          <div style="font-size:12px;color:#64748b;padding:6px 0;">
+            🔄 正在連線取得此座標最新當地氣象預報...
+          </div>
+        </div>
+      `;
+    }
+
+    const periodsHtml =
+      s.periods.length > 0
+        ? `
+        <div class="weather-hourly-strip">
+          ${s.periods
+            .map(
+              (p) => `
+              <div class="weather-period-box">
+                <span class="weather-period-label">${escapeHtml(p.label)}</span>
+                <span class="weather-period-temp">${p.icon} ${escapeHtml(p.tempStr)}</span>
+                <span class="weather-period-pop">${escapeHtml(p.popStr)}</span>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      `
+        : "";
+
+    const snowAlertHtml =
+      s.snowCm > 0
+        ? `<div class="weather-snow-alert">❄️ 預估當日累積降雪量約 ${s.snowCm} cm，山區道路與步道請特別留意防滑與保暖！</div>`
+        : "";
+
+    const currentBarHtml = s.current
+      ? `
+        <div class="weather-live-now-bar">
+          <span>🟢 <strong>當地目前即時實況：</strong>${s.current.icon} ${escapeHtml(
+          s.current.text
+        )} <strong>${s.current.temp}°C</strong>${
+          s.current.apparent != null ? `（體感 ${s.current.apparent}°C）` : ""
+        }</span>
+          <span style="color:#64748b;">${
+            s.current.humidity != null ? `濕度 ${s.current.humidity}%` : ""
+          }${s.current.wind != null ? `・風速 ${s.current.wind}km/h` : ""}</span>
+        </div>
+      `
+      : "";
+
+    const advice = buildClothingAdvice(s);
+    const updatedClock = s.fetchedAt ? formatTimeHHMMSS(s.fetchedAt) : "--:--:--";
+    const jmaLink = "https://www.jma.go.jp/bosai/weather_map/";
+
+    return `
+      <div class="weather-card">
+        <div class="weather-card-header">
+          <span class="weather-card-title">🌤️ ${escapeHtml(s.headerLabel)}</span>
+          <div style="display:inline-flex;align-items:center;gap:5px;">
+            <span class="weather-source-tag" title="資料整合日本氣象廳(JMA)與歐洲中期天氣預報中心(ECMWF)">JMA / Open-Meteo</span>
+            <button type="button" class="weather-refresh-btn" data-refresh-weather="1" title="重新取得最新天氣預報">🔄 更新</button>
+          </div>
+        </div>
+
+        <div class="weather-main-row">
+          <div class="weather-hero-left">
+            <span class="weather-big-icon">${s.wmo.icon}</span>
+            <div>
+              <div class="weather-temp-range">${s.tMin}°C ～ ${s.tMax}°C</div>
+              <div class="weather-desc-text">
+                ${escapeHtml(s.wmo.text)}${
+      s.appMin != null && s.appMax != null ? `（體感 ${s.appMin}°～${s.appMax}°C）` : ""
+    }
+              </div>
+            </div>
+          </div>
+
+          <div class="weather-metrics-right">
+            <span>💧 降雨機率 <strong>${s.pop}%</strong></span>
+            ${s.windMax != null ? `<span>💨 最大風速 ${s.windMax} km/h</span>` : ""}
+            ${s.elevation != null ? `<span>⛰️ 海拔約 ${s.elevation.toLocaleString()} m</span>` : ""}
+          </div>
+        </div>
+
+        ${snowAlertHtml}
+        ${periodsHtml}
+        ${currentBarHtml}
+        <div class="weather-advice-bar">💡 ${escapeHtml(advice)}</div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:10.5px;color:#64748b;">
+          <span>⏱️ 最後更新：${updatedClock}（每 15 分鐘自動更新）</span>
+          <a href="${jmaLink}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none;font-weight:700;">
+            日本氣象廳雲圖 ➔
+          </a>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindWeatherCardActions(rootEl, place) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-refresh-weather]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        btn.textContent = "⏳ 更新中...";
+        fetchAllSpotsAndHotelsWeather(true).finally(() => {
+          if (place && state.selectedPlaceId === place.id) {
+            refreshWeatherUIInDOM();
+          }
+        });
+      });
+    });
+  }
+
+  function refreshWeatherUIInDOM() {
+    // 1. 更新清單內所有可見景點與飯店的迷你天氣徽章（不重置捲軸位置）
+    document.querySelectorAll("[data-weather-badge-slot]").forEach((slot) => {
+      const pid = slot.getAttribute("data-weather-badge-slot");
+      const p = placeById.get(pid);
+      if (p) {
+        slot.innerHTML = buildMiniWeatherBadgeHtml(p);
+      }
+    });
+
+    // 2. 更新目前已開啟的景點／飯店詳細卡片與地圖彈出視窗
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && (sel.category === "spot" || sel.category === "hotel")) {
+        const detailSlot = document.getElementById("detail-weather-slot");
+        if (detailSlot) {
+          detailSlot.innerHTML = buildDetailWeatherCardHtml(sel);
+          bindWeatherCardActions(detailSlot, sel);
+        }
+        const popupSlot = document.getElementById("popup-weather-slot");
+        if (popupSlot) {
+          popupSlot.innerHTML = buildPopupWeatherHtml(sel);
+        }
+      }
+    }
+  }
+
+  function buildOpenMeteoUrl(latsStr, lngsStr) {
+    return (
+      `https://api.open-meteo.com/v1/forecast?latitude=${latsStr}&longitude=${lngsStr}` +
+      `&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m` +
+      `&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,precipitation_probability_max,snowfall_sum,wind_speed_10m_max` +
+      `&hourly=temperature_2m,precipitation_probability,weather_code` +
+      `&forecast_days=16&past_days=2&timezone=Asia%2FTokyo`
+    );
+  }
+
+  async function fetchSinglePlaceWeather(place) {
+    if (!place) return;
+    try {
+      const url = buildOpenMeteoUrl(place.lat.toFixed(4), place.lng.toFixed(4));
+      const resp = await fetchWithTimeout(url, {}, 7000);
+      if (!resp.ok) return;
+      const json = await resp.json();
+      const item = Array.isArray(json) ? json[0] : json;
+      if (item && item.daily) {
+        state.weatherByPlaceId[place.id] = {
+          ...item,
+          fetchedAt: new Date()
+        };
+        refreshWeatherUIInDOM();
+      }
+    } catch (_) {
+      // ignore single fetch failure
+    }
+  }
+
+  async function fetchAllSpotsAndHotelsWeather(force = false) {
+    if (state.weatherFetchInFlight) return;
+    if (
+      !force &&
+      state.weatherFetchedAt &&
+      Date.now() - state.weatherFetchedAt.getTime() < 14 * 60 * 1000
+    ) {
+      return;
+    }
+
+    const targets = DATA.places.filter((p) => p.category === "hotel" || p.category === "spot");
+    if (targets.length === 0) return;
+
+    state.weatherFetchInFlight = true;
+    try {
+      const lats = targets.map((p) => p.lat.toFixed(4)).join(",");
+      const lngs = targets.map((p) => p.lng.toFixed(4)).join(",");
+      const url = buildOpenMeteoUrl(lats, lngs);
+
+      const resp = await fetchWithTimeout(url, {}, 9000);
+      if (!resp.ok) throw new Error("Open-Meteo HTTP " + resp.status);
+      const json = await resp.json();
+      const list = Array.isArray(json) ? json : [json];
+      const now = new Date();
+
+      targets.forEach((place, idx) => {
+        const item = list[idx];
+        if (item && item.daily) {
+          state.weatherByPlaceId[place.id] = {
+            ...item,
+            fetchedAt: now
+          };
+        }
+      });
+      state.weatherFetchedAt = now;
+      refreshWeatherUIInDOM();
+    } catch (_) {
+      // 若批次查詢因網路瞬斷失敗，當使用者點選個別景點或飯店時仍會自動觸發單點補抓
+    } finally {
+      state.weatherFetchInFlight = false;
+    }
   }
 
   // ==================== Real-Time On-Screen Flight Status Engine ====================
@@ -2261,6 +2770,12 @@
     state.flightRefreshTimerId = setInterval(() => {
       refreshAllLiveFlightStatuses();
     }, 60000);
+
+    // 載入全部飯店與景點當日當地最新天氣預報（Open-Meteo JMA + ECMWF），並每 15 分鐘自動更新
+    fetchAllSpotsAndHotelsWeather(false);
+    state.weatherRefreshTimerId = setInterval(() => {
+      fetchAllSpotsAndHotelsWeather(true);
+    }, 15 * 60 * 1000);
 
     // 若預設切到旅遊當天，將上方天數標籤列捲動至當天按鈕可見位置
     if (state.todayTripDay != null) {
