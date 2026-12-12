@@ -239,6 +239,17 @@ html, body {
   flex-shrink: 0;
 }
 
+/* Unified Sidebar Scroll Container */
+.sidebar-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+}
+
 /* Day Tabs */
 .day-tabs-label {
   display: flex;
@@ -438,14 +449,14 @@ html, body {
   text-decoration: underline;
 }
 
-/* Day Summary Banner */
+/* Day Summary Banner (Compact & Collapsible) */
 .day-summary-banner {
-  margin: 10px 12px 4px;
-  padding: 10px 12px;
+  margin: 8px 12px 2px;
+  padding: 8px 10px;
   background: linear-gradient(135deg, #eff6ff 0%, #f8fafc 100%);
   border: 1px solid #bfdbfe;
-  border-radius: var(--radius-md);
-  font-size: 12px;
+  border-radius: 10px;
+  font-size: 11.5px;
   flex-shrink: 0;
 }
 
@@ -453,23 +464,53 @@ html, body {
   display: none;
 }
 
+.day-summary-toprow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .day-summary-title {
   font-weight: 700;
   color: #1e3a8a;
-  font-size: 13px;
-  margin-bottom: 4px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.day-summary-toggle-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid #bfdbfe;
+  background: #ffffff;
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-family: inherit;
+}
+
+.day-summary-toggle-btn:hover {
+  background: #dbeafe;
 }
 
 .day-summary-meals {
   color: var(--text-secondary);
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: 11px;
+  line-height: 1.4;
+  margin-top: 4px;
 }
 
-/* Day Summary Banner Weather Overview */
+/* Day Summary Banner Compact Horizontal Weather Overview */
 .day-weather-overview {
-  margin-top: 8px;
-  padding-top: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px dashed #93c5fd;
 }
 
@@ -478,68 +519,72 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 6px;
-  font-size: 11.5px;
+  margin-bottom: 5px;
+  font-size: 11px;
   font-weight: 800;
   color: #0369a1;
 }
 
-.day-weather-list {
+.day-weather-chips {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 3px;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
 }
 
-.day-weather-row {
-  display: flex;
+.day-weather-chips::-webkit-scrollbar {
+  height: 3px;
+}
+
+.day-weather-chips::-webkit-scrollbar-thumb {
+  background: #93c5fd;
+  border-radius: 99px;
+}
+
+.day-weather-chip {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
+  gap: 5px;
+  padding: 4px 8px;
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.92);
   border: 1px solid #dbeafe;
   cursor: pointer;
   transition: all 0.14s ease;
-  text-align: left;
   font-family: inherit;
-  width: 100%;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.day-weather-row:hover {
+.day-weather-chip:hover {
   background: #ffffff;
   border-color: #60a5fa;
-  transform: translateX(1px);
 }
 
 .day-weather-spot-name {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
   color: #1e293b;
-  white-space: nowrap;
+  max-width: 115px;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 0;
-  flex: 1;
 }
 
 .day-weather-spot-stats {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: 11px;
   font-weight: 700;
   color: #0c4a6e;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 /* ==================== Selected Detail Drawer / Card ==================== */
 .detail-card-wrapper {
   border-bottom: 2px solid #cbd5e1;
   background: #ffffff;
-  max-height: 48%;
-  overflow-y: auto;
   flex-shrink: 0;
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
 }
@@ -840,9 +885,8 @@ html, body {
 
 /* ==================== Places Scroll List ==================== */
 .places-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px 12px 24px;
+  flex: none;
+  padding: 8px 12px 28px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1939,8 +1983,38 @@ html, body {
     height: 26%;
   }
 
-  .detail-card-wrapper {
-    max-height: 62%;
+  .controls-section {
+    padding: 8px 10px 6px;
+  }
+
+  .day-tabs-label {
+    margin-bottom: 4px;
+  }
+
+  .quick-jump-row {
+    margin-top: 5px;
+  }
+
+  .quick-select {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
+  .category-filters {
+    margin-top: 5px;
+  }
+
+  .filter-toolbar {
+    margin-top: 5px;
+  }
+
+  .day-summary-banner {
+    margin: 6px 10px 2px;
+    padding: 7px 9px;
+  }
+
+  .places-list {
+    padding: 7px 10px 28px;
   }
 
   .map-legend {

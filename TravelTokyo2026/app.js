@@ -20,6 +20,7 @@
     flightRefreshTimerId: null,
     flightFetchInFlight: false,
     bannerCollapsed: false,
+    daySummaryCollapsed: false,
 
     // Live Spot & Hotel Weather State (Open-Meteo JMA + ECMWF)
     weatherByPlaceId: {},     // keyed by place.id -> raw Open-Meteo forecast payload + fetchedAt
@@ -1032,6 +1033,8 @@
       btn.addEventListener("click", () => {
         const val = btn.getAttribute("data-day");
         state.selectedDay = val === "all" ? "all" : Number(val);
+        const scrollBody = document.getElementById("sidebarScrollBody");
+        if (scrollBody) scrollBody.scrollTop = 0;
         renderDayTabs();
         renderDaySummary();
         renderQuickJumpOptions();
@@ -1044,6 +1047,13 @@
     });
   }
 
+  function getCompactSpotTitle(rawName) {
+    return String(rawName || "")
+      .replace(/（[^）]*）/g, "")
+      .replace(/\([^)]*\)/g, "")
+      .trim();
+  }
+
   function buildDayBannerWeatherOverviewHtml(dayNum) {
     const d = dayByNum.get(dayNum);
     if (!d) return "";
@@ -1052,37 +1062,37 @@
     let dayTargets = DATA.places.filter(
       (p) => p.category === "spot" && p.primaryDay === dayNum
     );
-    let sectionTitle = `🌤️ 當日景點即時天氣總覽（${d.date}）`;
+    let sectionTitle = `🌤️ 當日景點即時天氣（可左右滑動點選）`;
 
     if (dayTargets.length === 0) {
       dayTargets = DATA.places.filter(
         (p) => p.category === "hotel" && p.primaryDay === dayNum
       );
-      sectionTitle = `🌤️ 當日住宿地區即時天氣總覽（${d.date}）`;
+      sectionTitle = `🌤️ 當日住宿地區即時天氣`;
     }
 
     if (dayTargets.length === 0) return "";
 
-    const rowsHtml = dayTargets
+    const chipsHtml = dayTargets
       .map((spot) => {
         const s = resolvePlaceForecastForDay(spot, dayNum, "spot");
         const prefix = spot.category === "hotel" ? "🏨" : "📍";
+        const shortName = getCompactSpotTitle(spot.name);
         if (!s || s.tMin == null || s.tMax == null) {
           return `
-            <button type="button" class="day-weather-row" data-banner-jump="${spot.id}">
-              <span class="day-weather-spot-name">${prefix} ${escapeHtml(spot.name)}</span>
-              <span class="day-weather-spot-stats" style="color:#64748b;">載入氣象中...</span>
+            <button type="button" class="day-weather-chip" data-banner-jump="${spot.id}">
+              <span class="day-weather-spot-name">${prefix} ${escapeHtml(shortName)}</span>
+              <span class="day-weather-spot-stats" style="color:#64748b;">載入中...</span>
             </button>
           `;
         }
-        const nowTempStr = s.current ? `｜現 ${s.current.temp}°C` : "";
         return `
-          <button type="button" class="day-weather-row" data-banner-jump="${spot.id}" title="點選跳往地圖位置並查看詳細分時天氣">
-            <span class="day-weather-spot-name">${prefix} ${escapeHtml(spot.name)}</span>
+          <button type="button" class="day-weather-chip" data-banner-jump="${spot.id}" title="${escapeHtml(spot.name)}｜點選跳往地圖位置">
+            <span class="day-weather-spot-name">${prefix} ${escapeHtml(shortName)}</span>
             <span class="day-weather-spot-stats">
-              <span>${s.wmo.icon} ${escapeHtml(s.wmo.text)}</span>
+              <span>${s.wmo.icon}</span>
               <span>${s.tMin}°~${s.tMax}°C</span>
-              <span style="color:#0284c7;">💧${s.pop}%${escapeHtml(nowTempStr)}</span>
+              <span style="color:#0284c7;">💧${s.pop}%</span>
             </span>
           </button>
         `;
@@ -1091,7 +1101,7 @@
 
     const timeTag = state.weatherFetchedAt
       ? `${formatTimeHHMMSS(state.weatherFetchedAt)} 更新`
-      : "連線更新中";
+      : "更新中";
 
     return `
       <div class="day-weather-overview">
@@ -1099,16 +1109,23 @@
           <span>${escapeHtml(sectionTitle)}</span>
           <span style="display:inline-flex;align-items:center;gap:5px;">
             <span style="font-size:10px;font-weight:600;color:#64748b;">${timeTag}</span>
-            <button type="button" class="weather-refresh-btn" data-refresh-weather="1">🔄 更新</button>
+            <button type="button" class="weather-refresh-btn" data-refresh-weather="1">🔄</button>
           </span>
         </div>
-        <div class="day-weather-list">${rowsHtml}</div>
+        <div class="day-weather-chips">${chipsHtml}</div>
       </div>
     `;
   }
 
   function bindDaySummaryWeatherActions(bannerEl) {
     if (!bannerEl) return;
+    const toggleBtn = document.getElementById("toggleDaySummaryBtn");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        state.daySummaryCollapsed = !state.daySummaryCollapsed;
+        renderDaySummary();
+      });
+    }
     bannerEl.querySelectorAll("[data-banner-jump]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const pid = btn.getAttribute("data-banner-jump");
@@ -1131,12 +1148,27 @@
     }
 
     banner.classList.remove("hidden");
+
+    if (state.daySummaryCollapsed) {
+      banner.innerHTML = `
+        <div class="day-summary-toprow">
+          <div class="day-summary-title">📅 Day ${d.day}｜${escapeHtml(d.date)}：${escapeHtml(d.shortTitle)}</div>
+          <button type="button" class="day-summary-toggle-btn" id="toggleDaySummaryBtn">▼ 餐食＆天氣</button>
+        </div>
+      `;
+      bindDaySummaryWeatherActions(banner);
+      return;
+    }
+
     banner.innerHTML = `
-      <div class="day-summary-title">📅 Day ${d.day}｜${escapeHtml(d.date)}：${escapeHtml(d.shortTitle)}</div>
+      <div class="day-summary-toprow">
+        <div class="day-summary-title">📅 Day ${d.day}｜${escapeHtml(d.date)}：${escapeHtml(d.shortTitle)}</div>
+        <button type="button" class="day-summary-toggle-btn" id="toggleDaySummaryBtn">▲ 收合</button>
+      </div>
       <div class="day-summary-meals">
         🍱 <strong>早：</strong>${escapeHtml(d.meals.breakfast)} ｜
-        <strong>午：</strong>${escapeHtml(d.meals.lunch)}<br/>
-        🍽️ <strong>晚：</strong>${escapeHtml(d.meals.dinner)}
+        <strong>午：</strong>${escapeHtml(d.meals.lunch)} ｜
+        <strong>晚：</strong>${escapeHtml(d.meals.dinner)}
       </div>
       <div id="dayBannerWeatherSlot">${buildDayBannerWeatherOverviewHtml(d.day)}</div>
     `;
@@ -1637,10 +1669,10 @@
     renderPlacesList();
     renderQuickJumpOptions();
 
-    // Highlight card in list smoothly
-    const activeCard = document.querySelector(`.place-card[data-place-id="${placeId}"]`);
-    if (activeCard && fromMarker) {
-      activeCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    // 將選單捲動至詳細資訊卡片開頭，同時保持下方清單可繼續往下滑動瀏覽
+    const detailWrapper = document.getElementById("detailCardWrapper");
+    if (detailWrapper && !detailWrapper.classList.contains("hidden")) {
+      detailWrapper.scrollIntoView({ behavior: "smooth", block: "start" });
     }
 
     if (fly) {

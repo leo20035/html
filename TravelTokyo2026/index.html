@@ -105,17 +105,20 @@
           </div>
         </div>
 
-        <!-- Live On-Screen Flight Status Banner (Automatically visible on flight -1 / 0 / +1 days) -->
-        <div id="sidebarLiveFlightBanner" class="sidebar-flight-banner hidden"></div>
+        <!-- Unified Scrollable Body (Ensures smooth touch scrolling on mobile across banners, detail card & list) -->
+        <div class="sidebar-scroll-body" id="sidebarScrollBody">
+          <!-- Live On-Screen Flight Status Banner (Automatically visible on flight -1 / 0 / +1 days) -->
+          <div id="sidebarLiveFlightBanner" class="sidebar-flight-banner hidden"></div>
 
-        <!-- Selected Day Meals & Route Summary -->
-        <div id="daySummaryBanner" class="day-summary-banner hidden"></div>
+          <!-- Selected Day Meals & Route Summary -->
+          <div id="daySummaryBanner" class="day-summary-banner hidden"></div>
 
-        <!-- Selected Item Detail Drawer (Spot Intro / Hotel Facilities / Store Distances) -->
-        <div id="detailCardWrapper" class="detail-card-wrapper hidden"></div>
+          <!-- Selected Item Detail Drawer (Spot Intro / Hotel Facilities / Store Distances) -->
+          <div id="detailCardWrapper" class="detail-card-wrapper hidden"></div>
 
-        <!-- Scrollable Interactive Places List -->
-        <div id="placesList" class="places-list"></div>
+          <!-- Interactive Places List -->
+          <div id="placesList" class="places-list"></div>
+        </div>
       </aside>
 
       <!-- Right Map Area -->
