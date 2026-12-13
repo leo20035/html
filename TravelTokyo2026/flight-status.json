@@ -1,18 +1,18 @@
 {
-  "updatedAt": "2026-12-13T13:20:16Z",
-  "officialPublishedAt": "2026-12-13T13:14:44Z",
+  "updatedAt": "2026-12-13T13:37:03Z",
+  "officialPublishedAt": "2026-12-13T13:34:46Z",
   "syncedFromOfficial": true,
   "source": "桃園國際機場 (TPE) ＋ 東京成田國際機場 (NRT) 官方即時航班雙源同步",
   "airports": {
     "TPE": {
       "ok": true,
-      "syncedAt": "2026-12-13T13:20:15Z",
-      "officialPublishedAt": "2026-12-13T13:14:44Z",
+      "syncedAt": "2026-12-13T13:37:02Z",
+      "officialPublishedAt": "2026-12-13T13:34:46Z",
       "source": "桃園國際機場官方即時航班資料 (a_flight_v4.txt)"
     },
     "NRT": {
       "ok": true,
-      "syncedAt": "2026-12-13T13:20:16Z",
+      "syncedAt": "2026-12-13T13:37:03Z",
       "officialPublishedAt": null,
       "source": "東京成田國際機場官方即時航班資料 (narita-airport.jp)"
     }
@@ -51,8 +51,8 @@
         "estClock": "15:02",
         "statusRaw": "出發DEPARTED",
         "aircraft": "A350-100",
-        "officialPublishedAt": "2026-12-13T13:14:44Z",
-        "syncedAt": "2026-12-13T13:20:15Z",
+        "officialPublishedAt": "2026-12-13T13:34:46Z",
+        "syncedAt": "2026-12-13T13:37:02Z",
         "sourceName": "桃園國際機場官方即時航班 (TPE)"
       },
       "arrLeg": {
@@ -73,7 +73,7 @@
         "statusRaw": "已經到達",
         "aircraft": "",
         "officialPublishedAt": null,
-        "syncedAt": "2026-12-13T13:20:15Z",
+        "syncedAt": "2026-12-13T13:37:02Z",
         "sourceName": "東京成田機場官方即時航班 (NRT)"
       }
     },
@@ -111,7 +111,7 @@
         "statusRaw": "已起飛",
         "aircraft": "",
         "officialPublishedAt": null,
-        "syncedAt": "2026-12-13T13:20:16Z",
+        "syncedAt": "2026-12-13T13:37:03Z",
         "sourceName": "東京成田機場官方即時航班 (NRT)"
       },
       "arrLeg": {
@@ -131,8 +131,8 @@
         "estClock": "17:22",
         "statusRaw": "已到ARRIVED",
         "aircraft": "A350-100",
-        "officialPublishedAt": "2026-12-13T13:14:44Z",
-        "syncedAt": "2026-12-13T13:20:15Z",
+        "officialPublishedAt": "2026-12-13T13:34:46Z",
+        "syncedAt": "2026-12-13T13:37:02Z",
         "sourceName": "桃園國際機場官方即時航班 (TPE)"
       }
     }
