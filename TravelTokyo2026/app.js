@@ -2815,30 +2815,32 @@
     const isToday = activeIso === dateCtx.isoDate;
     const tripShortDate = dateLabel.split(" ")[0];
     const refShortDate = activeIso.slice(5).replace("-", "/");
+    const dayDisplayTag = dayObj ? `Day ${dayNum}・${dateLabel}` : dateLabel;
     let headerLabel;
     let unavailNotice = "";
 
     if (roleType === "hotel-checkin") {
       if (isTripDateForecast) {
-        headerLabel = `🌙 入住當日預報（Day ${dayNum}・${dateLabel}）`;
+        headerLabel = `🌙 入住當日預報（${dayDisplayTag}）`;
       } else {
         headerLabel = `📍 飯店當地目前參考天氣（${refShortDate}）`;
-        unavailNotice = `⏳ 行程入住日（Day ${dayNum}・${dateLabel}）預報尚未發布或已過期，以下為當地目前最新氣象參考（${refShortDate}）：`;
+        unavailNotice = `⏳ 行程入住日（${dayDisplayTag}）預報尚未發布或已過期，以下為當地目前最新氣象參考（${refShortDate}）：`;
       }
     } else if (roleType === "hotel-nextday") {
       if (isTripDateForecast) {
-        headerLabel = `🌅 隔日退房當地預報（Day ${dayNum}・${dateLabel}）`;
+        headerLabel = `🌅 隔日退房當地預報（${dayDisplayTag}）`;
       } else {
         headerLabel = `📍 飯店當地隔日參考天氣（${refShortDate}）`;
+        unavailNotice = `⏳ 隔日退房日（${dayDisplayTag}）預報尚未發布或已過期，以下為當地隔日最新氣象參考（${refShortDate}）：`;
       }
     } else {
       if (isTripDateForecast) {
         headerLabel = isToday
           ? `今日當地天氣預報（${dateLabel}）`
-          : `行程當日當地預報（Day ${dayNum}・${dateLabel}）`;
+          : `行程當日當地預報（${dayDisplayTag}）`;
       } else {
         headerLabel = `📍 當地目前參考天氣（${refShortDate}）`;
-        unavailNotice = `⏳ 行程當日（Day ${dayNum}・${dateLabel}）預報尚未發布或已過期，以下為當地目前最新氣象參考（${refShortDate}）：`;
+        unavailNotice = `⏳ 行程當日（${dayDisplayTag}）預報尚未發布或已過期，以下為當地目前最新氣象參考（${refShortDate}）：`;
       }
     }
 
@@ -2846,6 +2848,7 @@
 
     return {
       dayNum,
+      dayDisplayTag,
       isTripDateForecast,
       tripShortDate,
       refShortDate,
@@ -2876,30 +2879,65 @@
     return resolvePlaceForecastForDay(place, target.dayNum, "spot");
   }
 
+  function getHotelCheckoutFallbackMeta(place) {
+    const checkoutDayNum = (place.primaryDay || 1) + 1;
+    const checkoutDayObj = dayByNum.get(checkoutDayNum);
+    let checkoutIso = checkoutDayObj ? checkoutDayObj.isoDate : null;
+    if (!checkoutIso) {
+      const checkinObj = dayByNum.get(place.primaryDay || 1);
+      checkoutIso = checkinObj ? addOneDayIso(checkinObj.isoDate) : "2026-12-20";
+    }
+    const dateLabel = checkoutDayObj
+      ? checkoutDayObj.date
+      : checkoutIso.slice(5).replace("-", "/");
+    const shortDate = dateLabel.split(" ")[0];
+    const displayTag = checkoutDayObj ? `Day ${checkoutDayNum}・${dateLabel}` : dateLabel;
+    return { checkoutDayNum, shortDate, displayTag };
+  }
+
   function buildClothingAdvice(summary, nextDaySummary) {
     if (!summary) return "";
+    const validNext =
+      nextDaySummary && nextDaySummary.tMin != null && nextDaySummary.tMax != null
+        ? nextDaySummary
+        : null;
+    const nextMissingData = Boolean(
+      nextDaySummary && (nextDaySummary.tMin == null || nextDaySummary.tMax == null)
+    );
+    const primaryIsRef = !summary.isTripDateForecast;
+    const nextIsRef = Boolean(validNext && !validNext.isTripDateForecast);
+    const isRefAdvice = primaryIsRef || nextIsRef;
+
     const tips = [];
     const min1 = summary.tMin != null ? summary.tMin : 5;
-    const min2 = nextDaySummary && nextDaySummary.tMin != null ? nextDaySummary.tMin : min1;
+    const min2 = validNext && validNext.tMin != null ? validNext.tMin : min1;
     const lowestMin = Math.min(min1, min2);
     const maxDepth = Math.max(
       summary.snowDepthCm || 0,
-      nextDaySummary && nextDaySummary.snowDepthCm != null ? nextDaySummary.snowDepthCm : 0
+      validNext && validNext.snowDepthCm != null ? validNext.snowDepthCm : 0
     );
     const anySnow =
       maxDepth > 0 ||
       (summary.snowCm || 0) > 0 ||
       summary.wmo.isSnow ||
-      (nextDaySummary && ((nextDaySummary.snowCm || 0) > 0 || nextDaySummary.wmo.isSnow));
+      Boolean(validNext && ((validNext.snowCm || 0) > 0 || validNext.wmo.isSnow));
     const maxPop = Math.max(
       summary.pop != null ? summary.pop : -1,
-      nextDaySummary && nextDaySummary.pop != null ? nextDaySummary.pop : -1
+      validNext && validNext.pop != null ? validNext.pop : -1
     );
 
     if (maxDepth >= 1) {
-      tips.push(`❄️ 預估地面積雪約 ${maxDepth} cm，請務必穿著防滑防水鞋靴並備妥手套、毛帽`);
+      tips.push(
+        isRefAdvice
+          ? `❄️ 參考時段預估地面積雪約 ${maxDepth} cm，屆時若氣溫相近建議穿著防滑防水鞋靴並備妥手套、毛帽`
+          : `❄️ 預估地面積雪約 ${maxDepth} cm，請務必穿著防滑防水鞋靴並備妥手套、毛帽`
+      );
     } else if (anySnow) {
-      tips.push("❄️ 住宿／行程期間預報有降雪或薄雪機會，請穿著防滑保暖鞋靴並備妥手套、毛帽");
+      tips.push(
+        isRefAdvice
+          ? "❄️ 當地參考時段有降雪或薄雪機會，建議準備防滑保暖鞋靴與手套、毛帽"
+          : "❄️ 住宿／行程期間預報有降雪或薄雪機會，請穿著防滑保暖鞋靴並備妥手套、毛帽"
+      );
     } else if (lowestMin <= 0) {
       tips.push("🧣 最低溫達冰點上下，建議厚羽絨外套＋發熱衣、圍巾手套與暖暖包");
     } else if (lowestMin <= 6) {
@@ -2911,7 +2949,26 @@
     if (maxPop >= 40 && !anySnow) {
       tips.push(`☔ 最高降雨機率 ${maxPop}%，建議隨身攜帶摺疊傘`);
     }
-    return tips.join("；") + "。";
+
+    const coreAdvice = tips.join("；");
+    if (primaryIsRef) {
+      const refRange =
+        validNext && nextIsRef && validNext.refShortDate !== summary.refShortDate
+          ? `${summary.refShortDate}～${validNext.refShortDate}`
+          : summary.refShortDate;
+      const tripRange =
+        validNext && validNext.tripShortDate && validNext.tripShortDate !== summary.tripShortDate
+          ? `${summary.tripShortDate}～${validNext.tripShortDate}`
+          : summary.tripShortDate;
+      return `【參考氣象穿搭建議｜僅供參考】依當地近期參考天氣（${refRange}）推估：${coreAdvice}（${tripRange} 行程日預報尚未發布或已過期，出發前請再確認正式預報）。`;
+    }
+    if (nextIsRef && validNext) {
+      return `【含參考氣象穿搭建議｜退房日僅供參考】結合入住日（${summary.tripShortDate}）預報與隔日（${validNext.refShortDate}）當地參考天氣推估：${coreAdvice}（退房日 ${validNext.tripShortDate} 預報尚未發布）。`;
+    }
+    if (nextMissingData && nextDaySummary && nextDaySummary.tripShortDate) {
+      return `${coreAdvice}（註：隔日退房 ${nextDaySummary.tripShortDate} 預報尚未發布，目前僅依入住日預報評估）。`;
+    }
+    return `${coreAdvice}。`;
   }
 
   function buildMiniWeatherBadgeHtml(place) {
@@ -2941,10 +2998,17 @@
         const sd2 = s2.snowDepthCm != null && s2.snowDepthCm > 0 ? ` ❄️積雪${s2.snowDepthCm}cm` : "";
         const label2 = s2.isTripDateForecast
           ? `🌅 隔日 ${escapeHtml(s2.shortDateTag)}`
-          : `📍 隔日參考(${escapeHtml(s2.refShortDate)})`;
+          : `⏳ 退房 ${escapeHtml(s2.tripShortDate)} 未發布｜隔日參考(${escapeHtml(s2.refShortDate)})`;
         html += `
           <span class="mini-weather-tag ${snow2}">
             ${label2} ${s2.wmo.icon} ${s2.tMin}°~${s2.tMax}°C 💧${escapeHtml(formatPopText(s2.pop))}${escapeHtml(sd2)}
+          </span>
+        `;
+      } else {
+        const coMeta = getHotelCheckoutFallbackMeta(place);
+        html += `
+          <span class="mini-weather-tag">
+            ⏳ 退房 ${escapeHtml(coMeta.shortDate)} 預報尚未發布
           </span>
         `;
       }
@@ -2985,11 +3049,26 @@
       const sd1 = s1.snowDepthCm != null && s1.snowDepthCm > 0 ? `・❄️積雪 ${s1.snowDepthCm}cm` : "";
       const sd2 =
         s2 && s2.snowDepthCm != null && s2.snowDepthCm > 0 ? `・❄️積雪 ${s2.snowDepthCm}cm` : "";
-      const unavailLine = !s1.isTripDateForecast
-        ? `<span style="color:#b45309;font-weight:700;">⏳ 入住日（${escapeHtml(
-            s1.tripShortDate
-          )}）預報尚未發布／已過期</span><br/>`
-        : "";
+      const coMeta = getHotelCheckoutFallbackMeta(place);
+      const s2HasTemp = Boolean(s2 && s2.tMin != null && s2.tMax != null);
+      const s2MissingTripForecast = !s2HasTemp || !s2.isTripDateForecast;
+      const checkoutTripShort = s2 && s2.tripShortDate ? s2.tripShortDate : coMeta.shortDate;
+
+      let unavailLine = "";
+      if (!s1.isTripDateForecast && s2MissingTripForecast) {
+        unavailLine = `<span style="color:#b45309;font-weight:700;">⏳ 入住日（${escapeHtml(
+          s1.tripShortDate
+        )}）與退房日（${escapeHtml(checkoutTripShort)}）預報尚未發布／已過期</span><br/>`;
+      } else if (!s1.isTripDateForecast) {
+        unavailLine = `<span style="color:#b45309;font-weight:700;">⏳ 入住日（${escapeHtml(
+          s1.tripShortDate
+        )}）預報尚未發布／已過期</span><br/>`;
+      } else if (s2MissingTripForecast) {
+        unavailLine = `<span style="color:#b45309;font-weight:700;">⏳ 退房日（${escapeHtml(
+          checkoutTripShort
+        )}）預報尚未發布／已過期</span><br/>`;
+      }
+
       const prefix1 = s1.isTripDateForecast
         ? `🌙 入住 ${escapeHtml(s1.shortDateTag)}`
         : `📍 目前參考（${escapeHtml(s1.refShortDate)}）`;
@@ -2999,12 +3078,13 @@
           : s2
           ? `📍 隔日參考（${escapeHtml(s2.refShortDate)}）`
           : "";
-      const nextLine =
-        s2 && s2.tMin != null && s2.tMax != null
-          ? `<br/><strong>${prefix2}：${s2.wmo.icon} ${s2.tMin}°C ～ ${s2.tMax}°C（${escapeHtml(
-              s2.wmo.text
-            )}・💧${escapeHtml(formatPopText(s2.pop))}${escapeHtml(sd2)}）</strong>`
-          : "";
+      const nextLine = s2HasTemp
+        ? `<br/><strong>${prefix2}：${s2.wmo.icon} ${s2.tMin}°C ～ ${s2.tMax}°C（${escapeHtml(
+            s2.wmo.text
+          )}・💧${escapeHtml(formatPopText(s2.pop))}${escapeHtml(sd2)}）</strong>`
+        : `<br/><span style="color:#b45309;font-weight:700;">🌅 退房日（${escapeHtml(
+            checkoutTripShort
+          )}）：預報尚未發布</span>`;
       const nowSnowPart =
         s1.current && s1.current.snowDepthCm != null && s1.current.snowDepthCm > 0
           ? `・目前積雪 ${s1.current.snowDepthCm}cm`
@@ -3071,9 +3151,10 @@
     const hasNewSnow = s.snowCm != null && s.snowCm > 0;
     let snowAlertHtml = "";
     if (hasGroundSnow || hasNewSnow) {
+      const dayPrefix = s.isTripDateForecast ? "當日" : "參考日";
       const parts = [];
-      if (hasGroundSnow) parts.push(`地面預估積雪厚度約 ${s.snowDepthCm} cm`);
-      if (hasNewSnow) parts.push(`當日新降雪量約 ${s.snowCm} cm`);
+      if (hasGroundSnow) parts.push(`${s.isTripDateForecast ? "" : "參考日"}地面預估積雪厚度約 ${s.snowDepthCm} cm`);
+      if (hasNewSnow) parts.push(`${dayPrefix}新降雪量約 ${s.snowCm} cm`);
       snowAlertHtml = `<div class="weather-snow-alert">❄️ ${parts.join("，")}，外出請留意路面結冰防滑與保暖！</div>`;
     }
 
@@ -3142,15 +3223,32 @@
       `;
     }
 
-    const nextDayBlockHtml =
-      isHotel && sNext && sNext.tMin != null && sNext.tMax != null
-        ? `
-        <div class="weather-nextday-divider">
-          <div class="weather-nextday-label">${escapeHtml(sNext.headerLabel)}</div>
-          ${renderForecastDayBodySection(sNext, false)}
-        </div>
-      `
-        : "";
+    let nextDayBlockHtml = "";
+    if (isHotel) {
+      if (sNext && sNext.tMin != null && sNext.tMax != null) {
+        const nextFallbackNoticeHtml =
+          !sNext.isTripDateForecast && sNext.unavailNotice
+            ? `<div class="weather-fallback-notice">${escapeHtml(sNext.unavailNotice)}</div>`
+            : "";
+        nextDayBlockHtml = `
+          <div class="weather-nextday-divider">
+            <div class="weather-nextday-label">${escapeHtml(sNext.headerLabel)}</div>
+            ${nextFallbackNoticeHtml}
+            ${renderForecastDayBodySection(sNext, false)}
+          </div>
+        `;
+      } else {
+        const coMeta = getHotelCheckoutFallbackMeta(place);
+        nextDayBlockHtml = `
+          <div class="weather-nextday-divider">
+            <div class="weather-nextday-label">🌅 隔日退房當地預報（${escapeHtml(coMeta.displayTag)}）</div>
+            <div class="weather-fallback-notice">⏳ 隔日退房日（${escapeHtml(
+              coMeta.displayTag
+            )}）預報尚未發布或溫度資料未提供，請於接近出發日再更新查看。</div>
+          </div>
+        `;
+      }
+    }
 
     const currentBarHtml = s.current
       ? `
@@ -3172,6 +3270,12 @@
       : "";
 
     const advice = buildClothingAdvice(s, sNext);
+    const isRefAdvice =
+      !s.isTripDateForecast ||
+      Boolean(
+        isHotel &&
+          (!sNext || !sNext.isTripDateForecast || sNext.tMin == null || sNext.tMax == null)
+      );
     const updatedClock = s.fetchedAt ? formatTimeHHMMSS(s.fetchedAt) : "--:--:--";
     const jmaLink = "https://www.jma.go.jp/bosai/weather_map/";
 
@@ -3194,7 +3298,7 @@
         ${renderForecastDayBodySection(s, true)}
         ${nextDayBlockHtml}
         ${currentBarHtml}
-        <div class="weather-advice-bar">💡 ${escapeHtml(advice)}</div>
+        <div class="weather-advice-bar ${isRefAdvice ? "is-ref-advice" : ""}">💡 ${escapeHtml(advice)}</div>
 
         <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:10.5px;color:#64748b;">
           <span>⏱️ 最後更新：${updatedClock}（每 15 分鐘自動更新）</span>
