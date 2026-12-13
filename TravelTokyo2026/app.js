@@ -595,12 +595,12 @@
     }
   }
 
-  function fitVisibleJapanBounds() {
+  function fitPlacesBoundsOnMap(rawList) {
     state.mapFlyToken++;
-    const candidates = (state.syncMapFilter ? getFilteredPlaces() : DATA.places).filter(
-      (p) => p.lat > 30 // 聚焦日本關東範圍，避免連同台灣桃園機場縮太小
-    );
-    const list = candidates.length > 0 ? candidates : DATA.places.filter((p) => p.lat > 30);
+    const list =
+      Array.isArray(rawList) && rawList.length > 0
+        ? rawList
+        : DATA.places.filter((p) => p.lat > 30);
     if (list.length === 0) return;
 
     if (list.length === 1) {
@@ -610,6 +610,65 @@
 
     const bounds = L.latLngBounds(list.map((p) => [p.lat, p.lng]));
     map.flyToBounds(bounds, { padding: [42, 42], maxZoom: 15, duration: 0.85 });
+  }
+
+  function fitVisibleJapanBounds() {
+    const candidates = (state.syncMapFilter ? getFilteredPlaces() : DATA.places).filter(
+      (p) => p.lat > 30 // 聚焦日本關東範圍，避免連同台灣桃園機場縮太小
+    );
+    fitPlacesBoundsOnMap(candidates);
+  }
+
+  // 選擇日期行程全覽：維持目前所選天數，切換類別至「全部」並縮放呈現該日完整行程
+  function showSelectedDateOverview() {
+    state.selectedCategory = "all";
+    state.selectedPlaceId = null;
+    distanceLineLayer.clearLayers();
+    map.closePopup();
+    const scrollBody = document.getElementById("sidebarScrollBody");
+    if (scrollBody) scrollBody.scrollTop = 0;
+
+    renderDetailCard(null);
+    renderQuickJumpOptions();
+    renderCategoryCounts();
+    if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
+    renderPlacesList();
+    refreshWeatherUIInDOM();
+    refreshMapMarkers();
+
+    const dayJapanPlaces = DATA.places.filter(
+      (p) => matchesDayFilter(p, state.selectedDay) && p.lat > 30
+    );
+    fitPlacesBoundsOnMap(dayJapanPlaces);
+  }
+
+  // 日本行程全覽：切換至「全部行程 8天總覽」＋「全部 (50)」並縮放呈現日本 8 日完整行程
+  function showFullJapanTripOverview() {
+    state.selectedDay = "all";
+    state.selectedCategory = "all";
+    state.selectedPlaceId = null;
+    distanceLineLayer.clearLayers();
+    map.closePopup();
+    const scrollBody = document.getElementById("sidebarScrollBody");
+    if (scrollBody) scrollBody.scrollTop = 0;
+
+    renderDetailCard(null);
+    renderDayTabs();
+    renderDaySummary();
+    renderQuickJumpOptions();
+    renderCategoryCounts();
+    if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
+    renderPlacesList();
+    refreshWeatherUIInDOM();
+    refreshMapMarkers();
+
+    const allTab = document.querySelector('.day-tab[data-day="all"]');
+    if (allTab) {
+      allTab.scrollIntoView({ behavior: "smooth", inline: "start", block: "nearest" });
+    }
+
+    const allJapanPlaces = DATA.places.filter((p) => p.lat > 30);
+    fitPlacesBoundsOnMap(allJapanPlaces);
   }
 
   // ==================== Pedestrian Map Walking Route Engine (No Straight Lines) ====================
@@ -5079,13 +5138,17 @@
       refreshMapMarkers();
     });
 
-    // Fit current day / Japan bounds
+    // Fit current day / Selected Date Overview / Full Japan 8-Day Overview
     document.getElementById("fitDayBoundsBtn").addEventListener("click", () => {
       fitVisibleJapanBounds();
     });
 
+    document.getElementById("selectedDateOverviewBtn").addEventListener("click", () => {
+      showSelectedDateOverview();
+    });
+
     document.getElementById("japanOverviewBtn").addEventListener("click", () => {
-      fitVisibleJapanBounds();
+      showFullJapanTripOverview();
     });
 
     // 點選頂端「定位中」狀態膠囊立即即時更新目前位置（不強制拉走地圖視角，除非已開啟視角跟隨）

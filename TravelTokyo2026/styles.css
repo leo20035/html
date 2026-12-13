@@ -2219,6 +2219,18 @@ html, body {
     max-width: calc(100% - 16px);
   }
 
+  .map-floating-controls {
+    top: 8px;
+    right: 8px;
+    gap: 5px;
+  }
+
+  .map-ctrl-btn {
+    padding: 5px 9px;
+    font-size: 11.5px;
+    border-radius: 8px;
+  }
+
   .mobile-view-toggle {
     display: inline-flex;
   }
