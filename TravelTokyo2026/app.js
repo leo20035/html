@@ -12,6 +12,7 @@
   const USER_ROUTE_RECALC_MOVE_METERS = 50;               // 位移超過 50 公尺才重新查詢目前位置步行路線（防 GPS 漂移重算）
   const USER_ROUTE_NEARBY_BATCH_LIMIT = 6;                // 每次背景佇列優先規劃距離最近的 6 間可見超商
   const USER_ROUTE_CACHE_MAX_ENTRIES = 60;
+  const GLOBAL_ROUTE_MIN_INTERVAL_MS = 900;               // 全域單一路徑請求最小間隔（飯店＋目前位置＋手動重試共用節流）
 
   // ==================== Application State ====================
   const state = {
@@ -41,8 +42,8 @@
     hotelStoreRoutes: {},     // keyed by `${hotelId}__${storeId}` -> { distanceMeters, durationSeconds, coords, isIndoor }
     userStoreRoutes: {},      // keyed by `${lat4},${lng4}__${storeId}` -> { distanceMeters, durationSeconds, coords, isIndoor, cachedAt }
     userRouteAnchor: null,    // { lat, lng } 位移滿 50m 才更新錨點，避免原地 GPS 微幅漂移重複請求 API
-    userRouteQueueRunning: false,
-    routePrefetchRunning: false,
+    globalRouteQueueRunning: false,
+    lastGlobalRouteNetworkAt: 0,
 
     // Geolocation State
     trackingEnabled: false,
@@ -733,6 +734,7 @@
 
   async function fetchPedestrianMapRoute(fromLat, fromLng, toLat, toLng) {
     const surfaceCheckMeters = calcDistanceMeters(fromLat, fromLng, toLat, toLng);
+    // 室內／同棟直通不需發送外部網路請求，直接回傳不佔用節流時槽
     if (surfaceCheckMeters < 18) {
       return {
         isIndoor: true,
@@ -742,68 +744,80 @@
       };
     }
 
-    // 1. 優先使用 OpenStreetMap 官方社群行人專用路徑引擎 (OSRM routed-foot)
-    try {
-      const osrmUrl =
-        `https://routing.openstreetmap.de/routed-foot/route/v1/foot/` +
-        `${fromLng.toFixed(6)},${fromLat.toFixed(6)};${toLng.toFixed(6)},${toLat.toFixed(6)}` +
-        `?overview=full&geometries=geojson&steps=false`;
-      const resp = await fetchWithTimeout(osrmUrl, {}, 6500);
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data && data.code === "Ok" && Array.isArray(data.routes) && data.routes[0]) {
-          const r = data.routes[0];
-          const coords =
-            r.geometry && Array.isArray(r.geometry.coordinates)
-              ? r.geometry.coordinates.map((pt) => [pt[1], pt[0]])
-              : [];
-          if (coords.length >= 2) {
-            return {
-              isIndoor: false,
-              distanceMeters: Math.round(r.distance),
-              durationSeconds: Math.round(r.duration),
-              coords
-            };
-          }
-        }
-      }
-    } catch (_) {
-      // fallback to Valhalla pedestrian router
+    // 全域統一節流閘門：確保飯店預抓、目前位置佇列、手動重試與斷線重連之間皆至少間隔 900ms，絕不併發衝擊公開路由伺服器
+    const elapsedSinceLastNet = Date.now() - state.lastGlobalRouteNetworkAt;
+    if (state.lastGlobalRouteNetworkAt > 0 && elapsedSinceLastNet < GLOBAL_ROUTE_MIN_INTERVAL_MS) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, GLOBAL_ROUTE_MIN_INTERVAL_MS - elapsedSinceLastNet)
+      );
     }
 
-    // 2. 備援：Valhalla OpenStreetMap 行人坡度路徑引擎 (costing: pedestrian)
     try {
-      const payload = {
-        locations: [
-          { lat: fromLat, lon: fromLng },
-          { lat: toLat, lon: toLng }
-        ],
-        costing: "pedestrian",
-        units: "kilometers"
-      };
-      const valhallaUrl = `https://valhalla1.openstreetmap.de/route?json=${encodeURIComponent(
-        JSON.stringify(payload)
-      )}`;
-      const resp = await fetchWithTimeout(valhallaUrl, {}, 7000);
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data && data.trip && data.trip.summary && Array.isArray(data.trip.legs) && data.trip.legs[0]) {
-          const coords = decodeValhallaPolyline6(data.trip.legs[0].shape || "");
-          if (coords.length >= 2) {
-            return {
-              isIndoor: false,
-              distanceMeters: Math.round(data.trip.summary.length * 1000),
-              durationSeconds: Math.round(data.trip.summary.time),
-              coords
-            };
+      // 1. 優先使用 OpenStreetMap 官方社群行人專用路徑引擎 (OSRM routed-foot)
+      try {
+        const osrmUrl =
+          `https://routing.openstreetmap.de/routed-foot/route/v1/foot/` +
+          `${fromLng.toFixed(6)},${fromLat.toFixed(6)};${toLng.toFixed(6)},${toLat.toFixed(6)}` +
+          `?overview=full&geometries=geojson&steps=false`;
+        const resp = await fetchWithTimeout(osrmUrl, {}, 6500);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.code === "Ok" && Array.isArray(data.routes) && data.routes[0]) {
+            const r = data.routes[0];
+            const coords =
+              r.geometry && Array.isArray(r.geometry.coordinates)
+                ? r.geometry.coordinates.map((pt) => [pt[1], pt[0]])
+                : [];
+            if (coords.length >= 2) {
+              return {
+                isIndoor: false,
+                distanceMeters: Math.round(r.distance),
+                durationSeconds: Math.round(r.duration),
+                coords
+              };
+            }
           }
         }
+      } catch (_) {
+        // fallback to Valhalla pedestrian router
       }
-    } catch (_) {
-      // both routing servers unreachable
-    }
 
-    return null;
+      // 2. 備援：Valhalla OpenStreetMap 行人坡度路徑引擎 (costing: pedestrian)
+      try {
+        const payload = {
+          locations: [
+            { lat: fromLat, lon: fromLng },
+            { lat: toLat, lon: toLng }
+          ],
+          costing: "pedestrian",
+          units: "kilometers"
+        };
+        const valhallaUrl = `https://valhalla1.openstreetmap.de/route?json=${encodeURIComponent(
+          JSON.stringify(payload)
+        )}`;
+        const resp = await fetchWithTimeout(valhallaUrl, {}, 7000);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.trip && data.trip.summary && Array.isArray(data.trip.legs) && data.trip.legs[0]) {
+            const coords = decodeValhallaPolyline6(data.trip.legs[0].shape || "");
+            if (coords.length >= 2) {
+              return {
+                isIndoor: false,
+                distanceMeters: Math.round(data.trip.summary.length * 1000),
+                durationSeconds: Math.round(data.trip.summary.time),
+                coords
+              };
+            }
+          }
+        }
+      } catch (_) {
+        // both routing servers unreachable
+      }
+
+      return null;
+    } finally {
+      state.lastGlobalRouteNetworkAt = Date.now();
+    }
   }
 
   function formatRouteWalkMinutes(durationSeconds, isIndoor) {
@@ -875,7 +889,90 @@
   const failedHotelRouteMeta = new Map(); // key -> { failedAt, attempts, waitMs, coolingDown, timerId }
   const pendingUserRouteKeys = new Set();
   const failedUserRouteMeta = new Map();  // key -> { failedAt, attempts, waitMs, coolingDown, timerId }
-  const userRouteQueue = [];
+  const globalRouteQueue = [];            // 全域單一優先節流佇列（飯店路線＋目前位置路線＋手動重試共用）
+  const globalRouteTaskByKey = new Map(); // taskKey -> task
+  let globalRouteTaskSeq = 0;
+
+  function sortGlobalRouteQueue() {
+    globalRouteQueue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
+  }
+
+  function countQueuedUserRouteTasks() {
+    let count = 0;
+    for (let i = 0; i < globalRouteQueue.length; i++) {
+      if (globalRouteQueue[i].kind === "user") count++;
+    }
+    return count;
+  }
+
+  function pruneStaleQueuedUserRouteTasks(keepStoreIdSet) {
+    for (let i = globalRouteQueue.length - 1; i >= 0; i--) {
+      const t = globalRouteQueue[i];
+      if (t.kind === "user" && !t.started && !t.forceRetry && !keepStoreIdSet.has(t.storeId)) {
+        globalRouteQueue.splice(i, 1);
+        globalRouteTaskByKey.delete(t.taskKey);
+        t.resolve(null);
+      }
+    }
+  }
+
+  async function drainGlobalRouteQueue() {
+    if (state.globalRouteQueueRunning) return;
+    state.globalRouteQueueRunning = true;
+    try {
+      while (globalRouteQueue.length > 0) {
+        sortGlobalRouteQueue();
+        const task = globalRouteQueue.shift();
+        if (!task) continue;
+        task.started = true;
+        let result = null;
+        try {
+          result = await task.execute(task);
+        } catch (_) {
+          result = null;
+        } finally {
+          globalRouteTaskByKey.delete(task.taskKey);
+          task.resolve(result);
+        }
+      }
+    } finally {
+      state.globalRouteQueueRunning = false;
+    }
+  }
+
+  function enqueueGlobalPedestrianRouteTask({ taskKey, kind, storeId, priority, forceRetry, execute }) {
+    const existing = globalRouteTaskByKey.get(taskKey);
+    if (existing) {
+      if (!existing.started) {
+        if (priority < existing.priority) existing.priority = priority;
+        if (forceRetry) existing.forceRetry = true;
+        sortGlobalRouteQueue();
+      }
+      return existing.promise;
+    }
+
+    let resolvePromise;
+    const promise = new Promise((res) => {
+      resolvePromise = res;
+    });
+    const task = {
+      taskKey,
+      kind,
+      storeId,
+      priority,
+      seq: ++globalRouteTaskSeq,
+      forceRetry: Boolean(forceRetry),
+      started: false,
+      promise,
+      resolve: resolvePromise,
+      execute
+    };
+    globalRouteTaskByKey.set(taskKey, task);
+    globalRouteQueue.push(task);
+    sortGlobalRouteQueue();
+    drainGlobalRouteQueue();
+    return promise;
+  }
 
   function getRouteBackoffMs(attempts) {
     const idx = Math.min(Math.max(0, (attempts || 1) - 1), ROUTE_RETRY_BACKOFF_MS.length - 1);
@@ -1051,8 +1148,8 @@
         };
       }
 
-      // 不在渲染函式內直接併發打 API，改交由節流優先佇列（每秒最多 1 筆），等待期間先顯示直線預估避免空白
-      if (state.selectedPlaceId === store.id || userRouteQueue.length < USER_ROUTE_NEARBY_BATCH_LIMIT) {
+      // 不在渲染函式內直接併發打 API，改交由全域統一優先節流佇列（每秒最多 1 筆），等待期間先顯示直線預估避免空白
+      if (state.selectedPlaceId === store.id || countQueuedUserRouteTasks() < USER_ROUTE_NEARBY_BATCH_LIMIT) {
         enqueueUserStoreRoute(store.id, state.selectedPlaceId === store.id);
       }
       const isActivelyFetching = pendingUserRouteKeys.has(uKey) || state.selectedPlaceId === store.id;
@@ -1080,142 +1177,166 @@
     };
   }
 
-  async function ensureHotelToStoreRoute(store, forceRetry = false) {
+  function ensureHotelToStoreRoute(store, forceRetry = false, priorityOverride = null) {
     const hotel = getPairedHotel(store);
-    if (!hotel) return null;
+    if (!hotel) return Promise.resolve(null);
     const key = getHotelToStoreRouteKey(hotel, store);
     if (!forceRetry && state.hotelStoreRoutes[key]) {
-      return state.hotelStoreRoutes[key];
+      return Promise.resolve(state.hotelStoreRoutes[key]);
     }
     if (!forceRetry && isRouteFailureCoolingDown(failedHotelRouteMeta, key)) {
-      return null;
+      return Promise.resolve(null);
     }
-    if (pendingHotelRouteKeys.has(key)) {
-      return null;
-    }
-
-    pendingHotelRouteKeys.add(key);
     if (forceRetry) {
       clearSingleRouteFailure(failedHotelRouteMeta, key);
       refreshStoreRoutesUIInDOM(store.id);
     }
-    try {
-      const route = await fetchPedestrianMapRoute(hotel.lat, hotel.lng, store.lat, store.lng);
-      if (route) {
-        clearSingleRouteFailure(failedHotelRouteMeta, key);
-        state.hotelStoreRoutes[key] = route;
-        saveCachedWalkRoutes();
-      } else {
-        recordRouteFailureWithAutoRetry(failedHotelRouteMeta, key, () => {
-          if (isStoreCurrentlyRelevantInUI(store.id)) {
-            ensureHotelToStoreRoute(store, false);
+
+    const priority =
+      typeof priorityOverride === "number"
+        ? priorityOverride
+        : forceRetry
+        ? 0
+        : state.selectedPlaceId === store.id
+        ? 1
+        : 2;
+
+    return enqueueGlobalPedestrianRouteTask({
+      taskKey: `hotel:${key}`,
+      kind: "hotel",
+      storeId: store.id,
+      priority,
+      forceRetry,
+      execute: async (task) => {
+        if (!task.forceRetry && state.hotelStoreRoutes[key]) {
+          return state.hotelStoreRoutes[key];
+        }
+        if (!task.forceRetry && isRouteFailureCoolingDown(failedHotelRouteMeta, key)) {
+          return null;
+        }
+        pendingHotelRouteKeys.add(key);
+        if (task.forceRetry) {
+          clearSingleRouteFailure(failedHotelRouteMeta, key);
+          refreshStoreRoutesUIInDOM(store.id);
+        }
+        try {
+          const route = await fetchPedestrianMapRoute(hotel.lat, hotel.lng, store.lat, store.lng);
+          if (route) {
+            clearSingleRouteFailure(failedHotelRouteMeta, key);
+            state.hotelStoreRoutes[key] = route;
+            saveCachedWalkRoutes();
+          } else {
+            recordRouteFailureWithAutoRetry(failedHotelRouteMeta, key, () => {
+              if (isStoreCurrentlyRelevantInUI(store.id)) {
+                ensureHotelToStoreRoute(store, false, state.selectedPlaceId === store.id ? 1 : 2);
+              }
+            });
           }
-        });
+          refreshStoreRoutesUIInDOM(store.id);
+          return route;
+        } finally {
+          pendingHotelRouteKeys.delete(key);
+        }
       }
-      refreshStoreRoutesUIInDOM(store.id);
-      return route;
-    } finally {
-      pendingHotelRouteKeys.delete(key);
-    }
+    });
   }
 
-  async function ensureUserToStoreRoute(store, forceRetry = false) {
-    if (!state.userLocation) return null;
-    const roughMeters = calcDistanceMeters(
+  function ensureUserToStoreRoute(store, forceRetry = false, priorityOverride = null) {
+    if (!state.userLocation) return Promise.resolve(null);
+    const roughMetersNow = calcDistanceMeters(
       store.lat,
       store.lng,
       state.userLocation.lat,
       state.userLocation.lng
     );
-    if (roughMeters > USER_WALK_ROUTE_MAX_METERS) return null;
+    if (roughMetersNow > USER_WALK_ROUTE_MAX_METERS) return Promise.resolve(null);
 
-    const anchor = resolveUserRouteAnchor(state.userLocation) || state.userLocation;
-    const key = getUserToStoreRouteKey(state.userLocation, store);
-    const cached = getValidCachedUserRoute(key);
-    if (!forceRetry && cached) return cached;
-    if (!forceRetry && isRouteFailureCoolingDown(failedUserRouteMeta, key)) return null;
-    if (pendingUserRouteKeys.has(key)) return null;
-
-    pendingUserRouteKeys.add(key);
+    const initialKey = getUserToStoreRouteKey(state.userLocation, store);
+    const initialCached = getValidCachedUserRoute(initialKey);
+    if (!forceRetry && initialCached) return Promise.resolve(initialCached);
+    if (!forceRetry && isRouteFailureCoolingDown(failedUserRouteMeta, initialKey)) {
+      return Promise.resolve(null);
+    }
     if (forceRetry) {
-      clearSingleRouteFailure(failedUserRouteMeta, key);
+      clearSingleRouteFailure(failedUserRouteMeta, initialKey);
       refreshStoreRoutesUIInDOM(store.id);
     }
-    try {
-      const route = await fetchPedestrianMapRoute(
-        anchor.lat,
-        anchor.lng,
-        store.lat,
-        store.lng
-      );
-      if (route) {
-        clearSingleRouteFailure(failedUserRouteMeta, key);
-        const existingKeys = Object.keys(state.userStoreRoutes);
-        if (existingKeys.length >= USER_ROUTE_CACHE_MAX_ENTRIES) {
-          delete state.userStoreRoutes[existingKeys[0]];
-        }
-        state.userStoreRoutes[key] = {
-          ...route,
-          cachedAt: Date.now()
-        };
-      } else {
-        recordRouteFailureWithAutoRetry(failedUserRouteMeta, key, () => {
-          if (state.userLocation && isStoreCurrentlyRelevantInUI(store.id)) {
-            enqueueUserStoreRoute(store.id, state.selectedPlaceId === store.id);
-          }
-        });
-      }
-      refreshStoreRoutesUIInDOM(store.id);
-      return route;
-    } finally {
-      pendingUserRouteKeys.delete(key);
-    }
-  }
 
-  // 單一節流佇列處理「目前位置 ➔ 鄰近超商」步行路線：優先計算已點選超商與最近門市，每次間隔 900ms 避免觸發 429 限流
-  function enqueueUserStoreRoute(storeId, highPriority = false) {
-    if (!storeId || !state.userLocation) return;
-    const existingIdx = userRouteQueue.indexOf(storeId);
-    if (existingIdx !== -1) {
-      if (highPriority && existingIdx > 0) {
-        userRouteQueue.splice(existingIdx, 1);
-        userRouteQueue.unshift(storeId);
-      }
-    } else if (highPriority) {
-      userRouteQueue.unshift(storeId);
-    } else {
-      userRouteQueue.push(storeId);
-    }
-    drainUserRouteQueue();
-  }
+    const priority =
+      typeof priorityOverride === "number"
+        ? priorityOverride
+        : forceRetry
+        ? 0
+        : state.selectedPlaceId === store.id
+        ? 1
+        : 2;
 
-  async function drainUserRouteQueue() {
-    if (state.userRouteQueueRunning) return;
-    state.userRouteQueueRunning = true;
-    try {
-      while (userRouteQueue.length > 0 && state.userLocation) {
-        const nextId = userRouteQueue.shift();
-        const store = placeById.get(nextId);
-        if (!store) continue;
-        const dMeters = calcDistanceMeters(
+    return enqueueGlobalPedestrianRouteTask({
+      taskKey: `user:${store.id}`,
+      kind: "user",
+      storeId: store.id,
+      priority,
+      forceRetry,
+      execute: async (task) => {
+        if (!state.userLocation) return null;
+        const roughMeters = calcDistanceMeters(
           store.lat,
           store.lng,
           state.userLocation.lat,
           state.userLocation.lng
         );
-        if (dMeters > USER_WALK_ROUTE_MAX_METERS) continue;
-        const uKey = getUserToStoreRouteKey(state.userLocation, store);
-        if (getValidCachedUserRoute(uKey) || isRouteFailureCoolingDown(failedUserRouteMeta, uKey)) {
-          continue;
+        if (roughMeters > USER_WALK_ROUTE_MAX_METERS) return null;
+
+        const anchor = resolveUserRouteAnchor(state.userLocation) || state.userLocation;
+        const key = getUserToStoreRouteKey(state.userLocation, store);
+        const cached = getValidCachedUserRoute(key);
+        if (!task.forceRetry && cached) return cached;
+        if (!task.forceRetry && isRouteFailureCoolingDown(failedUserRouteMeta, key)) return null;
+
+        pendingUserRouteKeys.add(key);
+        if (task.forceRetry) {
+          clearSingleRouteFailure(failedUserRouteMeta, key);
+          refreshStoreRoutesUIInDOM(store.id);
         }
-        await ensureUserToStoreRoute(store, false);
-        if (userRouteQueue.length > 0) {
-          await new Promise((resolve) => setTimeout(resolve, 900));
+        try {
+          const route = await fetchPedestrianMapRoute(
+            anchor.lat,
+            anchor.lng,
+            store.lat,
+            store.lng
+          );
+          if (route) {
+            clearSingleRouteFailure(failedUserRouteMeta, key);
+            const existingKeys = Object.keys(state.userStoreRoutes);
+            if (existingKeys.length >= USER_ROUTE_CACHE_MAX_ENTRIES) {
+              delete state.userStoreRoutes[existingKeys[0]];
+            }
+            state.userStoreRoutes[key] = {
+              ...route,
+              cachedAt: Date.now()
+            };
+          } else {
+            recordRouteFailureWithAutoRetry(failedUserRouteMeta, key, () => {
+              if (state.userLocation && isStoreCurrentlyRelevantInUI(store.id)) {
+                enqueueUserStoreRoute(store.id, state.selectedPlaceId === store.id);
+              }
+            });
+          }
+          refreshStoreRoutesUIInDOM(store.id);
+          return route;
+        } finally {
+          pendingUserRouteKeys.delete(key);
         }
       }
-    } finally {
-      state.userRouteQueueRunning = false;
-    }
+    });
+  }
+
+  // 委派至全域統一優先節流佇列（Priority 0: 手動重試 / 1: 目前選取門市 / 2: 鄰近可見門市 / 3: 背景飯店預載）
+  function enqueueUserStoreRoute(storeId, highPriority = false) {
+    if (!storeId || !state.userLocation) return Promise.resolve(null);
+    const store = placeById.get(storeId);
+    if (!store) return Promise.resolve(null);
+    return ensureUserToStoreRoute(store, false, highPriority ? 1 : 2);
   }
 
   function scheduleNearbyVisibleUserStoreRoutes() {
@@ -1232,8 +1353,17 @@
       .sort((a, b) => a.dist - b.dist)
       .slice(0, USER_ROUTE_NEARBY_BATCH_LIMIT);
 
-    // 清空舊排序，改依「目前選取優先 ➔ 距離由近到遠」重新排入佇列
-    userRouteQueue.length = 0;
+    const keepIds = new Set(nearbyVisible.map((item) => item.store.id));
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && (sel.category === "cvs" || sel.category === "supermarket")) {
+        keepIds.add(sel.id);
+      }
+    }
+
+    // 移除已不在目前篩選視野中的未啟動舊佇列項目，再依「目前選取優先 ➔ 距離由近到遠」排入全域佇列
+    pruneStaleQueuedUserRouteTasks(keepIds);
+
     if (state.selectedPlaceId) {
       const sel = placeById.get(state.selectedPlaceId);
       if (sel && (sel.category === "cvs" || sel.category === "supermarket")) {
@@ -1294,8 +1424,10 @@
       }
 
       const shouldShowRetryBtn = Boolean(hDisp.isFallback || uDisp.isFallback);
-      const hasRetryBtn = Boolean(document.getElementById("retryWalkRouteBtn"));
-      if (shouldShowRetryBtn !== hasRetryBtn) {
+      const retryBtnEl = document.getElementById("retryWalkRouteBtn");
+      const hasRetryBtn = Boolean(retryBtnEl);
+      const manualRetryBusy = Boolean(retryBtnEl && retryBtnEl.disabled);
+      if (!manualRetryBusy && shouldShowRetryBtn !== hasRetryBtn) {
         renderDetailCard(store);
       }
 
@@ -1388,23 +1520,17 @@
     }
   }
 
-  // 背景溫和預先載入各飯店至周邊超商／超市的真實街道步行路線（遵守每秒最多 1 次請求禮儀並寫入 localStorage）
-  async function startGentleStoreRoutesPrefetch() {
-    if (state.routePrefetchRunning) return;
-    state.routePrefetchRunning = true;
+  // 背景溫和預先載入各飯店至周邊超商／超市的真實街道步行路線（統一排入全域最低優先序 Priority 3，與目前位置佇列共用 900ms 節流器）
+  function startGentleStoreRoutesPrefetch() {
     const stores = DATA.places.filter((p) => p.category === "cvs" || p.category === "supermarket");
-
     for (let i = 0; i < stores.length; i++) {
       const store = stores[i];
       const hotel = getPairedHotel(store);
       if (!hotel) continue;
       const key = getHotelToStoreRouteKey(hotel, store);
       if (state.hotelStoreRoutes[key]) continue;
-
-      await ensureHotelToStoreRoute(store);
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      ensureHotelToStoreRoute(store, false, 3);
     }
-    state.routePrefetchRunning = false;
   }
 
   // ==================== UI Rendering ====================
@@ -3520,8 +3646,30 @@
     };
   }
 
+  function parseValidOfficialTimestamp(rawVal, maxAgeMs = 7 * 24 * 3600 * 1000) {
+    if (!rawVal) return null;
+    const d = rawVal instanceof Date ? rawVal : new Date(rawVal);
+    const ms = d.getTime();
+    if (isNaN(ms)) return null;
+    const ageMs = Date.now() - ms;
+    if (ageMs < -5 * 60000 || ageMs > maxAgeMs) return null;
+    return d;
+  }
+
+  function extractHttpLastModifiedDate(resp) {
+    try {
+      if (!resp || !resp.headers || typeof resp.headers.get !== "function") return null;
+      const lm = resp.headers.get("last-modified");
+      return parseValidOfficialTimestamp(lm);
+    } catch (_) {
+      return null;
+    }
+  }
+
   // 解析桃園國際機場官方 a_flight_v4.txt CSV 內容，擷取 JX804 (出境 D) 與 JX801 (入境 A)
-  function parseTaoyuanFidsTxt(rawText, dateCtx) {
+  function parseTaoyuanFidsTxt(rawText, dateCtx, metaOptions = {}) {
+    const { officialPublishedAt = null, isViaProxy = false } = metaOptions;
+    const validPubDate = parseValidOfficialTimestamp(officialPublishedAt);
     const results = {};
     if (!rawText || typeof rawText !== "string") return results;
 
@@ -3590,8 +3738,12 @@
         results[f.id] = {
           ...matched,
           isDemoSample,
-          officialUpdatedAt: new Date(),
-          sourceName: "桃園國際機場官方即時航班 (FIDS)"
+          officialPublishedAt: validPubDate,
+          officialSyncedAt: null,
+          officialUpdatedAt: validPubDate,
+          sourceName: isViaProxy
+            ? "桃園國際機場官方航班檔 (代理擷取)"
+            : "桃園國際機場官方即時航班 (FIDS 直連)"
         };
       }
     });
@@ -3672,7 +3824,12 @@
       if (validPayloads.length > 0) {
         const best = validPayloads[0];
         const json = best.json;
-        const officialUpdatedAt = new Date(best.tsMs);
+        const officialSyncedAt = new Date(best.tsMs);
+        const officialPublishedAt = parseValidOfficialTimestamp(
+          json.officialPublishedAt,
+          24 * 3600 * 1000
+        );
+        const officialUpdatedAt = officialPublishedAt || officialSyncedAt;
         const ageMinutes = (Date.now() - best.tsMs) / 60000;
 
         if (ageMinutes >= -5 && ageMinutes <= 120) {
@@ -3682,6 +3839,8 @@
             if (rec && (rec.schedDateIso === f.flightDate || (dateCtx && dateCtx.isSimulated))) {
               parsed[f.id] = {
                 ...rec,
+                officialPublishedAt,
+                officialSyncedAt,
                 officialUpdatedAt,
                 isDemoSample: rec.schedDateIso !== f.flightDate,
                 sourceName: best.isRaw
@@ -3723,7 +3882,13 @@
           decoded = new TextDecoder("utf-8").decode(buf);
         }
         if (decoded && decoded.includes("JX")) {
-          return parseTaoyuanFidsTxt(decoded, dateCtx);
+          const isViaProxy = i > 0;
+          // 僅直連桃機官網時採用其 HTTP Last-Modified 作為官方發布時間；經第三方 CORS 代理時不誤將代理標頭或本機時間當作官方發布時間
+          const headerPublishedAt = !isViaProxy ? extractHttpLastModifiedDate(resp) : null;
+          return parseTaoyuanFidsTxt(decoded, dateCtx, {
+            officialPublishedAt: headerPublishedAt,
+            isViaProxy
+          });
         }
       } catch (_) {
         // try next endpoint
@@ -3867,6 +4032,8 @@
       state.liveFlightData[f.id] = {
         loading: false,
         fetchedAt: now,
+        officialPublishedAt: fids && fids.officialPublishedAt ? fids.officialPublishedAt : null,
+        officialSyncedAt: fids && fids.officialSyncedAt ? fids.officialSyncedAt : null,
         officialUpdatedAt: fids && fids.officialUpdatedAt ? fids.officialUpdatedAt : null,
         hasLiveOfficial,
         sourceName,
@@ -3945,25 +4112,55 @@
       )}，目前畫面示範顯示今日桃園機場真實 <strong>${escapeHtml(flight.flightCode)}</strong> 即時看板資料。`;
     }
 
-    const dataAgeMin =
-      live && live.officialUpdatedAt instanceof Date && !isNaN(live.officialUpdatedAt.getTime())
-        ? Math.max(0, Math.round((Date.now() - live.officialUpdatedAt.getTime()) / 60000))
+    const pubAt =
+      live && live.officialPublishedAt instanceof Date && !isNaN(live.officialPublishedAt.getTime())
+        ? live.officialPublishedAt
         : null;
+    const syncAt =
+      live && live.officialSyncedAt instanceof Date && !isNaN(live.officialSyncedAt.getTime())
+        ? live.officialSyncedAt
+        : null;
+    const refOfficialAt =
+      pubAt ||
+      syncAt ||
+      (live && live.officialUpdatedAt instanceof Date && !isNaN(live.officialUpdatedAt.getTime())
+        ? live.officialUpdatedAt
+        : null);
+
+    const dataAgeMin = refOfficialAt
+      ? Math.max(0, Math.round((Date.now() - refOfficialAt.getTime()) / 60000))
+      : null;
 
     let staleOrConflictHtml = "";
     if (live && live.conflictWarning) {
       staleOrConflictHtml = `<div class="fids-stale-warn">${escapeHtml(live.conflictWarning)}</div>`;
     } else if (dataAgeMin != null && dataAgeMin > 30 && !live.isDemoSample) {
-      staleOrConflictHtml = `<div class="fids-stale-warn">⚠️ 官方航班資料距上次同步已 ${dataAgeMin} 分鐘，最新登機門、起降與轉盤請以機場現場看板或星宇官網為準。</div>`;
+      const basisLabel = pubAt ? "官方檔案發布" : "伺服器上次同步";
+      staleOrConflictHtml = `<div class="fids-stale-warn">⚠️ 航班資料距${basisLabel}已 ${dataAgeMin} 分鐘，最新登機門、起降與轉盤請以機場現場看板或星宇官網為準。</div>`;
     }
 
     let updatedStr = "正在連線取得機場即時航班動態...";
     if (live && live.fetchedAt) {
-      if (dataAgeMin != null && live.officialUpdatedAt) {
-        const ageTag = dataAgeMin <= 1 ? "1 分鐘內" : `${dataAgeMin} 分鐘前`;
-        updatedStr = `${escapeHtml(live.sourceName)}｜官方同步 ${formatTimeHHMMSS(
-          live.officialUpdatedAt
-        )}（${ageTag}）・網頁讀取 ${formatTimeHHMMSS(live.fetchedAt)}`;
+      const ageTag = dataAgeMin != null ? (dataAgeMin <= 1 ? "1 分鐘內" : `${dataAgeMin} 分鐘前`) : "";
+      if (pubAt && syncAt) {
+        updatedStr = `${escapeHtml(live.sourceName)}｜官方發布 ${formatTimeHHMMSS(
+          pubAt
+        )}（${ageTag}）・伺服器同步 ${formatTimeHHMMSS(syncAt)}・網頁擷取 ${formatTimeHHMMSS(
+          live.fetchedAt
+        )}`;
+      } else if (pubAt) {
+        updatedStr = `${escapeHtml(live.sourceName)}｜官方發布 ${formatTimeHHMMSS(
+          pubAt
+        )}（${ageTag}）・網頁擷取 ${formatTimeHHMMSS(live.fetchedAt)}`;
+      } else if (syncAt || refOfficialAt) {
+        const tsToShow = syncAt || refOfficialAt;
+        updatedStr = `${escapeHtml(live.sourceName)}｜伺服器同步 ${formatTimeHHMMSS(
+          tsToShow
+        )}（${ageTag}）・網頁擷取 ${formatTimeHHMMSS(live.fetchedAt)}`;
+      } else if (live.hasLiveOfficial || live.isDemoSample) {
+        updatedStr = `${escapeHtml(live.sourceName)}｜網頁擷取 ${formatTimeHHMMSS(
+          live.fetchedAt
+        )}（官方原始檔未附發布時戳）`;
       } else {
         updatedStr = `${escapeHtml(live.sourceName)}｜網頁檢查 ${formatTimeHHMMSS(live.fetchedAt)}`;
       }

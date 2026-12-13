@@ -35,6 +35,7 @@ jobs:
           import time
           import urllib.request
           from datetime import datetime, timezone
+          from email.utils import parsedate_to_datetime
 
           URL = "https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt"
           HEADERS = {
@@ -42,12 +43,23 @@ jobs:
               "Accept": "text/plain,*/*;q=0.9"
           }
           raw_bytes = None
+          official_published_iso = None
           last_err = None
           for attempt in range(3):
               try:
                   req = urllib.request.Request(URL, headers=HEADERS)
                   with urllib.request.urlopen(req, timeout=25) as resp:
                       raw_bytes = resp.read()
+                      lm_hdr = resp.headers.get("Last-Modified")
+                      if lm_hdr:
+                          try:
+                              lm_dt = parsedate_to_datetime(lm_hdr)
+                              if lm_dt is not None:
+                                  if lm_dt.tzinfo is None:
+                                      lm_dt = lm_dt.replace(tzinfo=timezone.utc)
+                                  official_published_iso = lm_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                          except Exception:
+                              official_published_iso = None
                   break
               except Exception as err:
                   last_err = err
@@ -143,6 +155,7 @@ jobs:
           else:
               payload = {
                   "updatedAt": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "officialPublishedAt": official_published_iso,
                   "syncedFromOfficial": True,
                   "source": "桃園國際機場官方即時航班資料 (a_flight_v4.txt)",
                   "flights": flights
