@@ -4040,54 +4040,124 @@
       .sort((a, b) => b.tsMs - a.tsMs);
   }
 
-  function normalizeSyncedLegFromJson(rawLeg, flight, fallbackAirportCode, fallbackDir, metaCtx) {
-    if (!rawLeg || typeof rawLeg !== "object") return null;
-    const schedIso = String(rawLeg.schedDateIso || "").trim();
-    if (!schedIso) return null;
-    const isSimulated = Boolean(metaCtx && metaCtx.isSimulated);
-    if (schedIso !== flight.flightDate && !isSimulated) {
-      return null;
+  function inspectSyncedLegFromJson(
+    rawLeg,
+    flight,
+    fallbackAirportCode,
+    fallbackDir,
+    metaCtx,
+    isLegacyFlatTpe = false
+  ) {
+    if (rawLeg === null || rawLeg === undefined) {
+      return { leg: null, rejectedAsInvalidOrExpired: false };
     }
+    if (typeof rawLeg !== "object" || Array.isArray(rawLeg)) {
+      return { leg: null, rejectedAsInvalidOrExpired: true };
+    }
+    const schedIso = String(rawLeg.schedDateIso || "").trim();
+    if (!schedIso || !/^\d{4}-\d{2}-\d{2}$/.test(schedIso)) {
+      return { leg: null, rejectedAsInvalidOrExpired: true };
+    }
+
     const apCode = String(rawLeg.airportCode || fallbackAirportCode || "").toUpperCase();
     const hasAirportsDict = Boolean(
       metaCtx && metaCtx.airportsMeta && typeof metaCtx.airportsMeta === "object"
     );
-    const apMeta = hasAirportsDict ? metaCtx.airportsMeta[apCode] : null;
-
-    // 各機場獨立判斷同步時效（BUG-017C）：絕不用另一機場或整份 JSON 的時間戳掩蓋單一機場過期快照
-    const rawSyncCandidate =
-      rawLeg.syncedAt ||
-      (apMeta && apMeta.syncedAt) ||
-      (!hasAirportsDict && apCode === "TPE" ? metaCtx.officialSyncedAt : null);
-    const legSyncAt = parseValidOfficialTimestamp(rawSyncCandidate, 120 * 60000);
-    if (rawSyncCandidate && !legSyncAt) {
-      return null;
-    }
-
-    const legPubAt = parseValidOfficialTimestamp(
-      rawLeg.officialPublishedAt ||
-        (apMeta && apMeta.officialPublishedAt) ||
-        (!hasAirportsDict && apCode === "TPE" ? metaCtx.defaultPublishedAt : null),
-      24 * 3600 * 1000
+    const apMeta =
+      hasAirportsDict &&
+      metaCtx.airportsMeta[apCode] &&
+      typeof metaCtx.airportsMeta[apCode] === "object"
+        ? metaCtx.airportsMeta[apCode]
+        : null;
+    const allowLegacyTpeFallback = Boolean(
+      isLegacyFlatTpe && !hasAirportsDict && apCode === "TPE" && metaCtx && metaCtx.isLegacyTpePayload
     );
 
+    // 各航段與所屬機場獨立判斷同步時效（BUG-017C）：
+    // 1. 若航段本身帶有 syncedAt，必須直接通過 120 分鐘效期驗證（過期或無效即拒絕，絕不用機場或頂層時戳掩蓋）。
+    // 2. 若航段未帶 syncedAt，僅可採用所屬機場之 airports[apCode].syncedAt（舊版單一桃園扁平 JSON 則保留相容）。
+    // 3. 若缺少有效之個別航段及所屬機場同步時戳，立即拒絕並允許前端備援查詢，絕不直接視為有效即時資料。
+    const hasOwnLegSync =
+      rawLeg.syncedAt !== undefined &&
+      rawLeg.syncedAt !== null &&
+      String(rawLeg.syncedAt).trim() !== "";
+    const hasApSync = Boolean(
+      apMeta &&
+        apMeta.syncedAt !== undefined &&
+        apMeta.syncedAt !== null &&
+        String(apMeta.syncedAt).trim() !== ""
+    );
+
+    let rawSyncCandidate = null;
+    if (hasOwnLegSync) {
+      rawSyncCandidate = rawLeg.syncedAt;
+    } else if (hasApSync) {
+      rawSyncCandidate = apMeta.syncedAt;
+    } else if (allowLegacyTpeFallback) {
+      rawSyncCandidate = metaCtx.officialSyncedAt;
+    }
+
+    const legSyncAt = parseValidOfficialTimestamp(rawSyncCandidate, 120 * 60000);
+    if (!legSyncAt) {
+      return { leg: null, rejectedAsInvalidOrExpired: true };
+    }
+
+    const isSimulated = Boolean(metaCtx && metaCtx.isSimulated);
+    if (schedIso !== flight.flightDate && !isSimulated) {
+      return { leg: null, rejectedAsInvalidOrExpired: false };
+    }
+
+    const hasOwnPub =
+      rawLeg.officialPublishedAt !== undefined &&
+      rawLeg.officialPublishedAt !== null &&
+      String(rawLeg.officialPublishedAt).trim() !== "";
+    const rawPubCandidate = hasOwnPub
+      ? rawLeg.officialPublishedAt
+      : apMeta && apMeta.officialPublishedAt
+      ? apMeta.officialPublishedAt
+      : allowLegacyTpeFallback
+      ? metaCtx.defaultPublishedAt
+      : null;
+    const legPubAt = parseValidOfficialTimestamp(rawPubCandidate, 24 * 3600 * 1000);
+
     return {
-      ...rawLeg,
-      airportCode: apCode,
-      direction: String(rawLeg.direction || fallbackDir || "D").toUpperCase(),
-      isDemoSample: schedIso !== flight.flightDate,
-      officialPublishedAt: legPubAt,
-      officialSyncedAt: legSyncAt,
-      officialUpdatedAt: legPubAt || legSyncAt,
-      sourceName:
-        apCode === "NRT"
-          ? metaCtx.isRaw
-            ? "成田機場官方資料 (NRT GitHub Raw 同步)"
-            : "成田機場官方資料 (NRT GitHub 同步)"
-          : metaCtx.isRaw
-          ? "桃園機場官方資料 (TPE GitHub Raw 同步)"
-          : "桃園機場官方資料 (TPE GitHub 同步)"
+      leg: {
+        ...rawLeg,
+        airportCode: apCode,
+        direction: String(rawLeg.direction || fallbackDir || "D").toUpperCase(),
+        isDemoSample: schedIso !== flight.flightDate,
+        officialPublishedAt: legPubAt,
+        officialSyncedAt: legSyncAt,
+        officialUpdatedAt: legPubAt || legSyncAt,
+        sourceName:
+          apCode === "NRT"
+            ? metaCtx && metaCtx.isRaw
+              ? "成田機場官方資料 (NRT GitHub Raw 同步)"
+              : "成田機場官方資料 (NRT GitHub 同步)"
+            : metaCtx && metaCtx.isRaw
+            ? "桃園機場官方資料 (TPE GitHub Raw 同步)"
+            : "桃園機場官方資料 (TPE GitHub 同步)"
+      },
+      rejectedAsInvalidOrExpired: false
     };
+  }
+
+  function normalizeSyncedLegFromJson(
+    rawLeg,
+    flight,
+    fallbackAirportCode,
+    fallbackDir,
+    metaCtx,
+    isLegacyFlatTpe = false
+  ) {
+    return inspectSyncedLegFromJson(
+      rawLeg,
+      flight,
+      fallbackAirportCode,
+      fallbackDir,
+      metaCtx,
+      isLegacyFlatTpe
+    ).leg;
   }
 
   function evaluateLegFreshness(leg, airportCode, roleLabel) {
@@ -4172,6 +4242,7 @@
     const isSimulated = Boolean(dateCtx && dateCtx.isSimulated);
     const byFlightId = {};
     const freshOfficialSyncedAirports = new Set();
+    const rejectedBackendLegKeys = new Set();
 
     try {
       const candidates = buildFlightStatusJsonCandidates();
@@ -4201,12 +4272,23 @@
           json.officialPublishedAt,
           24 * 3600 * 1000
         );
+        const flightRecords = Object.values(json.flights || {}).filter(
+          (r) => r && typeof r === "object"
+        );
+        const hasDualLegStructure = flightRecords.some(
+          (r) => "depLeg" in r || "arrLeg" in r || "depAirportCode" in r || "arrAirportCode" in r
+        );
+        const isLegacyTpePayload = Boolean(
+          !json.airports && json.syncedFromOfficial && !hasDualLegStructure
+        );
+
         const metaCtx = {
           isSimulated,
           isRaw: best.isRaw,
           officialSyncedAt,
           defaultPublishedAt,
-          airportsMeta: json.airports || null
+          airportsMeta: json.airports || null,
+          isLegacyTpePayload
         };
 
         // 逐機場獨立紀錄是否已由後端成功直連同步且仍在 120 分鐘效期內
@@ -4221,37 +4303,64 @@
               freshOfficialSyncedAirports.add(String(apKey).toUpperCase());
             }
           });
-        } else if (json.syncedFromOfficial) {
-          // 舊版單一機場 JSON 僅代表 TPE 已同步，NRT 仍須允許前端獨立補抓
+        } else if (isLegacyTpePayload) {
+          // 舊版單一機場扁平 JSON 僅代表 TPE 已同步，NRT 仍須允許前端獨立補抓
           freshOfficialSyncedAirports.add("TPE");
         }
 
         let matchedAny = false;
         flightsToResolve.forEach((f) => {
           const rec = json.flights[f.flightCode];
+          if (rec !== undefined && rec !== null && typeof rec !== "object") {
+            rejectedBackendLegKeys.add(`${f.id}:dep`);
+            rejectedBackendLegKeys.add(`${f.id}:arr`);
+            return;
+          }
           if (!rec || typeof rec !== "object") return;
 
-          let depLeg = normalizeSyncedLegFromJson(
+          const hasDualKeysOnRec =
+            "depLeg" in rec || "arrLeg" in rec || "depAirportCode" in rec || "arrAirportCode" in rec;
+
+          const depCheck = inspectSyncedLegFromJson(
             rec.depLeg,
             f,
             f.depAirportCode,
             "D",
-            metaCtx
+            metaCtx,
+            false
           );
-          let arrLeg = normalizeSyncedLegFromJson(
+          const arrCheck = inspectSyncedLegFromJson(
             rec.arrLeg,
             f,
             f.arrAirportCode,
             "A",
-            metaCtx
+            metaCtx,
+            false
           );
+          let depLeg = depCheck.leg;
+          let arrLeg = arrCheck.leg;
 
-          // 相容舊版單一桃園機場結構之 flight-status.json
-          if (!depLeg && !arrLeg && rec.schedDateIso) {
+          if (depCheck.rejectedAsInvalidOrExpired) {
+            rejectedBackendLegKeys.add(`${f.id}:dep`);
+          }
+          if (arrCheck.rejectedAsInvalidOrExpired) {
+            rejectedBackendLegKeys.add(`${f.id}:arr`);
+          }
+
+          // 相容舊版單一桃園機場扁平結構之 flight-status.json
+          if (!hasDualKeysOnRec && !depLeg && !arrLeg) {
             if (f.depAirportCode === "TPE") {
-              depLeg = normalizeSyncedLegFromJson(rec, f, "TPE", "D", metaCtx);
+              const legCheck = inspectSyncedLegFromJson(rec, f, "TPE", "D", metaCtx, true);
+              depLeg = legCheck.leg;
+              if (legCheck.rejectedAsInvalidOrExpired) {
+                rejectedBackendLegKeys.add(`${f.id}:dep`);
+              }
             } else if (f.arrAirportCode === "TPE") {
-              arrLeg = normalizeSyncedLegFromJson(rec, f, "TPE", "A", metaCtx);
+              const legCheck = inspectSyncedLegFromJson(rec, f, "TPE", "A", metaCtx, true);
+              arrLeg = legCheck.leg;
+              if (legCheck.rejectedAsInvalidOrExpired) {
+                rejectedBackendLegKeys.add(`${f.id}:arr`);
+              }
             }
           }
 
@@ -4276,7 +4385,9 @@
       // fallback to frontend modular providers below
     }
 
-    // 2. 針對尚未取得之個別機場端點（起飛端或抵達端分開檢查），僅在該機場尚未由後端新鮮同步或處於模擬預覽時獨立補抓
+    // 2. 針對尚未取得之個別機場端點（起飛端或抵達端分開檢查）：
+    //    若該端在後端 JSON 因過期(>120m)或缺少有效時戳遭拒絕（rejectedBackendLegKeys），
+    //    即使 freshOfficialSyncedAirports 已記錄該機場同步成功，仍必須允許該端獨立進行前端備援查詢（BUG-017C）。
     const reg = window.AirportFidsRegistry;
     if (reg) {
       const missingQueries = [];
@@ -4284,11 +4395,13 @@
         const current = byFlightId[f.id] || { depLeg: null, arrLeg: null };
         const depAp = String(f.depAirportCode || "").toUpperCase();
         const arrAp = String(f.arrAirportCode || "").toUpperCase();
+        const depRejected = rejectedBackendLegKeys.has(`${f.id}:dep`);
+        const arrRejected = rejectedBackendLegKeys.has(`${f.id}:arr`);
 
         if (
           !current.depLeg &&
           reg.getProvider(depAp) &&
-          (isSimulated || !freshOfficialSyncedAirports.has(depAp))
+          (isSimulated || depRejected || !freshOfficialSyncedAirports.has(depAp))
         ) {
           missingQueries.push({
             key: `${f.id}:dep`,
@@ -4303,7 +4416,7 @@
         if (
           !current.arrLeg &&
           reg.getProvider(arrAp) &&
-          (isSimulated || !freshOfficialSyncedAirports.has(arrAp))
+          (isSimulated || arrRejected || !freshOfficialSyncedAirports.has(arrAp))
         ) {
           missingQueries.push({
             key: `${f.id}:arr`,

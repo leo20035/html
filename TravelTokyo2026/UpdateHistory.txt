@@ -206,3 +206,13 @@ TravelTokyo2026 互動旅遊地圖 — 版本更新歷史紀錄 (Update History)
   - 強化預覽模式單端樣本標示、跨日狀態隔離與桃機當日樣本對齊（tpe_taoyuan.py / tpe-provider.js / resolveDualLegFlightStatus）：
       * 桃機模組於非航班日預覽回退時優先選取台北當日執飛同班號（與成田日本當日基準對齊），避免優先抓到隔日空白預告班表。
       * 當起降任一端為非目標航班日樣本時，於對應欄位與狀態列逐端標明實際樣本日期（如「(預覽 12/13)」），且雙端分屬不同日期時禁止跨日混併狀態並顯示跨日樣本提示。
+
+--------------------------------------------------------------------------------
+
+[2026-12-13 21:35] 強化個別航段時效強制檢核與過期獨立備援機制及成田巢狀／外層登機門異動解析
+  - 補強個別航段同步時效強制驗證與過期／無效資料之獨立前端備援（inspectSyncedLegFromJson / fetchDualAirportOfficialFids）：
+      * 後端雙機場 JSON 中之個別航段若同時缺少有效之航段同步時戳（syncedAt）與所屬機場同步時戳（airports[apCode].syncedAt），或航段自身同步時戳已逾 120 分鐘／格式異常，立即拒絕採用（同時以 isLegacyTpePayload 精準識別並完整保留舊版單一桃園扁平 JSON 相容性）。
+      * 新增 rejectedBackendLegKeys 逐航段紀錄（區分起飛端與抵達端）：當個別航段因過期（超過 120 分鐘）或缺少有效時戳遭拒絕時，不受 freshOfficialSyncedAirports 已記錄該機場同步成功所阻擋，允許該航段獨立觸發前端備援查詢。
+  - 統一並補齊前後端成田機場登機門異動解析邏輯（extract_nrt_gate_display / extractNaritaGateDisplay）：
+      * 依成田官方 BFF API 真實欄位（gate[].gateNo 搭配 gate[].changeGateNo）驗證，並同步補強巢狀 gate 物件（含 {gateNo, changeGateNo}、{nameOfGate, changeNameOfGate}、{gate, changeGate}、{original, changed}）及最外層 changeGateNo 欄位之原登機門與異動後登機門解析。
+      * 確保 Python 與 JavaScript 採用一對一對稱解析與空值佔位符過濾邏輯，異動時統一呈現「最新登機門（原 舊登機門）」（如「65（原 63）」）。

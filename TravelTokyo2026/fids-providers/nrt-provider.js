@@ -22,45 +22,134 @@
 
   const NRT_SEARCH_BASE = "https://www.narita-airport.jp/api/bff/searchFlight/";
 
-  function extractGateList(rawGateField) {
-    const out = [];
-    if (!rawGateField) return out;
-    if (typeof rawGateField === "string") {
-      const v = rawGateField.trim();
-      if (v) out.push(v);
-      return out;
+  const EMPTY_GATE_TOKENS = new Set(["", "-", "--", "---", "N/A", "NULL", "NONE", "UNDEFINED"]);
+
+  function cleanGateToken(val) {
+    if (val === null || val === undefined || typeof val === "boolean" || typeof val === "object") {
+      return "";
     }
-    if (Array.isArray(rawGateField)) {
-      rawGateField.forEach((item) => {
-        if (item && typeof item === "object") {
-          const origV = String(item.gateNo || item.name || "").trim();
-          const chgV = String(item.changeGateNo || "").trim();
-          if (origV && out.indexOf(origV) === -1) out.push(origV);
-          if (chgV && out.indexOf(chgV) === -1) out.push(chgV);
-        } else if (typeof item === "string" && item.trim()) {
-          const sv = item.trim();
-          if (out.indexOf(sv) === -1) out.push(sv);
-        }
-      });
-      return out;
+    if (typeof val !== "string" && (typeof val !== "number" || !Number.isFinite(val))) {
+      return "";
     }
-    if (typeof rawGateField === "object") {
-      const chgSub = rawGateField.changeNameOfGate || rawGateField.changeGate;
-      const origSub = rawGateField.nameOfGate || rawGateField.gate;
-      if (chgSub) return extractGateList(chgSub);
-      if (origSub) return extractGateList(origSub);
-      const single = String(
-        rawGateField.changeGateNo || rawGateField.gateNo || rawGateField.name || ""
-      ).trim();
-      if (single) out.push(single);
+    const s = String(val).trim();
+    if (!s || EMPTY_GATE_TOKENS.has(s.toUpperCase())) {
+      return "";
     }
-    return out;
+    return s;
   }
 
+  function appendUniqueGate(target, token) {
+    if (token && target.indexOf(token) === -1) {
+      target.push(token);
+    }
+  }
+
+  function collectGateTokens(rawNode) {
+    const orig = [];
+    const changed = [];
+    if (rawNode === null || rawNode === undefined || typeof rawNode === "boolean") {
+      return { orig, changed };
+    }
+    if (typeof rawNode === "string" || typeof rawNode === "number") {
+      const tok = cleanGateToken(rawNode);
+      if (tok) orig.push(tok);
+      return { orig, changed };
+    }
+    if (Array.isArray(rawNode)) {
+      rawNode.forEach((item) => {
+        const sub = collectGateTokens(item);
+        sub.orig.forEach((g) => appendUniqueGate(orig, g));
+        sub.changed.forEach((g) => appendUniqueGate(changed, g));
+      });
+      return { orig, changed };
+    }
+    if (typeof rawNode === "object") {
+      const origContainerKeys = ["nameOfGate", "gate", "original", "originalGate", "origGate"];
+      origContainerKeys.forEach((k) => {
+        if (rawNode[k] !== undefined && rawNode[k] !== null) {
+          const sub = collectGateTokens(rawNode[k]);
+          sub.orig.forEach((g) => appendUniqueGate(orig, g));
+          sub.changed.forEach((g) => appendUniqueGate(changed, g));
+        }
+      });
+
+      const origScalarKeys = ["gateNo", "origGateNo", "originalGateNo", "name", "number"];
+      for (let i = 0; i < origScalarKeys.length; i++) {
+        const tok = cleanGateToken(rawNode[origScalarKeys[i]]);
+        if (tok) {
+          appendUniqueGate(orig, tok);
+          break;
+        }
+      }
+
+      const chgContainerKeys = [
+        "changeNameOfGate",
+        "changeGate",
+        "changedGate",
+        "change",
+        "changed",
+        "newGate"
+      ];
+      chgContainerKeys.forEach((k) => {
+        if (rawNode[k] !== undefined && rawNode[k] !== null) {
+          const sub = collectGateTokens(rawNode[k]);
+          sub.orig.forEach((g) => appendUniqueGate(changed, g));
+          sub.changed.forEach((g) => appendUniqueGate(changed, g));
+        }
+      });
+
+      const chgScalarKeys = ["changeGateNo", "changedGateNo", "newGateNo"];
+      for (let i = 0; i < chgScalarKeys.length; i++) {
+        const tok = cleanGateToken(rawNode[chgScalarKeys[i]]);
+        if (tok) {
+          appendUniqueGate(changed, tok);
+          break;
+        }
+      }
+    }
+    return { orig, changed };
+  }
+
+  // 與後端 Python extract_nrt_gate_display() 保持 1:1 一致之成田登機門異動解析邏輯（BUG-017D）
   function extractNaritaGateDisplay(matchedRow) {
-    if (!matchedRow || typeof matchedRow !== "object") return "";
-    const origGates = extractGateList(matchedRow.gate);
-    const changedGates = extractGateList(matchedRow.changeGate || matchedRow.changedGate);
+    if (!matchedRow || typeof matchedRow !== "object" || Array.isArray(matchedRow)) {
+      return "";
+    }
+    const origGates = [];
+    const changedGates = [];
+
+    const fromGate = collectGateTokens(matchedRow.gate);
+    fromGate.orig.forEach((g) => appendUniqueGate(origGates, g));
+    fromGate.changed.forEach((g) => appendUniqueGate(changedGates, g));
+
+    const topOrigKeys = ["gateNo", "origGateNo", "originalGateNo"];
+    for (let i = 0; i < topOrigKeys.length; i++) {
+      const tok = cleanGateToken(matchedRow[topOrigKeys[i]]);
+      if (tok) {
+        appendUniqueGate(origGates, tok);
+        break;
+      }
+    }
+
+    const topChgContainers = ["changeGate", "changedGate", "changeNameOfGate"];
+    topChgContainers.forEach((k) => {
+      if (matchedRow[k] !== undefined && matchedRow[k] !== null) {
+        const sub = collectGateTokens(matchedRow[k]);
+        sub.orig.forEach((g) => appendUniqueGate(changedGates, g));
+        sub.changed.forEach((g) => appendUniqueGate(changedGates, g));
+      }
+    });
+
+    const topChgScalars = ["changeGateNo", "changedGateNo", "newGateNo"];
+    for (let i = 0; i < topChgScalars.length; i++) {
+      const tok = cleanGateToken(matchedRow[topChgScalars[i]]);
+      if (tok) {
+        const existIdx = changedGates.indexOf(tok);
+        if (existIdx !== -1) changedGates.splice(existIdx, 1);
+        changedGates.push(tok);
+        break;
+      }
+    }
 
     if (changedGates.length > 0) {
       const latest = changedGates[changedGates.length - 1];

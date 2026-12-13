@@ -43,53 +43,124 @@ def extract_clock_hhmm(val: str) -> str:
     return m.group(1).zfill(5) if m else ""
 
 
-def _extract_gate_list(raw_gate_field) -> list:
-    out = []
-    if isinstance(raw_gate_field, str):
-        v = raw_gate_field.strip()
-        if v:
-            out.append(v)
-    elif isinstance(raw_gate_field, dict):
-        chg_sub = raw_gate_field.get("changeNameOfGate") or raw_gate_field.get("changeGate")
-        orig_sub = raw_gate_field.get("nameOfGate") or raw_gate_field.get("gate")
-        if chg_sub:
-            out.extend(_extract_gate_list(chg_sub))
-        elif orig_sub:
-            out.extend(_extract_gate_list(orig_sub))
-        else:
-            v = str(
-                raw_gate_field.get("changeGateNo")
-                or raw_gate_field.get("gateNo")
-                or raw_gate_field.get("name")
-                or ""
-            ).strip()
-            if v:
-                out.append(v)
-    elif isinstance(raw_gate_field, list):
-        for item in raw_gate_field:
-            if isinstance(item, dict):
-                orig_v = str(item.get("gateNo") or item.get("name") or "").strip()
-                chg_v = str(item.get("changeGateNo") or "").strip()
-                if orig_v and orig_v not in out:
-                    out.append(orig_v)
-                if chg_v and chg_v not in out:
-                    out.append(chg_v)
-            elif isinstance(item, str) and item.strip() and item.strip() not in out:
-                out.append(item.strip())
-    return out
+_EMPTY_GATE_TOKENS = {"", "-", "--", "---", "N/A", "NULL", "NONE", "UNDEFINED"}
+
+
+def _clean_gate_token(val) -> str:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return ""
+    if not isinstance(val, (str, int, float)):
+        return ""
+    s = str(val).strip()
+    if not s or s.upper() in _EMPTY_GATE_TOKENS:
+        return ""
+    return s
+
+
+def _append_unique_gate(target: list, token: str) -> None:
+    if token and token not in target:
+        target.append(token)
+
+
+def _collect_gate_tokens(raw_node) -> tuple:
+    """
+    Recursively collect `(orig_gates, changed_gates)` from Narita's official `gate` field
+    (`[{"gateNo": "65", "gatePOI": "...", "changeGateNo": "75", "changeGatePOI": "..."}]`)
+    as well as nested `gate` dicts (`{gateNo, changeGateNo}`, `{nameOfGate, changeNameOfGate}`,
+    `{gate, changeGate}`, `{original, changed}`) and multi-entry arrays.
+    """
+    orig = []
+    changed = []
+    if raw_node is None or isinstance(raw_node, bool):
+        return orig, changed
+
+    if isinstance(raw_node, (str, int, float)):
+        tok = _clean_gate_token(raw_node)
+        if tok:
+            orig.append(tok)
+        return orig, changed
+
+    if isinstance(raw_node, list):
+        for item in raw_node:
+            sub_o, sub_c = _collect_gate_tokens(item)
+            for g in sub_o:
+                _append_unique_gate(orig, g)
+            for g in sub_c:
+                _append_unique_gate(changed, g)
+        return orig, changed
+
+    if isinstance(raw_node, dict):
+        for k in ("nameOfGate", "gate", "original", "originalGate", "origGate"):
+            if k in raw_node and raw_node.get(k) is not None:
+                sub_o, sub_c = _collect_gate_tokens(raw_node.get(k))
+                for g in sub_o:
+                    _append_unique_gate(orig, g)
+                for g in sub_c:
+                    _append_unique_gate(changed, g)
+
+        for k in ("gateNo", "origGateNo", "originalGateNo", "name", "number"):
+            tok = _clean_gate_token(raw_node.get(k))
+            if tok:
+                _append_unique_gate(orig, tok)
+                break
+
+        for k in ("changeNameOfGate", "changeGate", "changedGate", "change", "changed", "newGate"):
+            if k in raw_node and raw_node.get(k) is not None:
+                sub_o, sub_c = _collect_gate_tokens(raw_node.get(k))
+                for g in sub_o:
+                    _append_unique_gate(changed, g)
+                for g in sub_c:
+                    _append_unique_gate(changed, g)
+
+        for k in ("changeGateNo", "changedGateNo", "newGateNo"):
+            tok = _clean_gate_token(raw_node.get(k))
+            if tok:
+                _append_unique_gate(changed, tok)
+                break
+
+    return orig, changed
 
 
 def extract_nrt_gate_display(matched_row: dict) -> str:
     """
     Resolve Narita gate display while prioritizing reassigned/changed gate (`BUG-017D`).
-    Handles `changeGate`, `changeNameOfGate`, `changeGateNo`, or multi-entry `[oldGate, newGate]`.
+    Verified against Narita's official BFF JSON (`gate[].gateNo` + `gate[].changeGateNo`),
+    nested `gate` objects, top-level `changeGateNo` / `changeGate`, and multi-entry arrays.
+    Logic is kept 1-to-1 identical with JS `extractNaritaGateDisplay()`.
     """
     if not isinstance(matched_row, dict):
         return ""
-    orig_gates = _extract_gate_list(matched_row.get("gate"))
-    changed_gates = _extract_gate_list(
-        matched_row.get("changeGate") or matched_row.get("changedGate")
-    )
+
+    orig_gates = []
+    changed_gates = []
+
+    g_orig, g_chg = _collect_gate_tokens(matched_row.get("gate"))
+    for g in g_orig:
+        _append_unique_gate(orig_gates, g)
+    for g in g_chg:
+        _append_unique_gate(changed_gates, g)
+
+    for k in ("gateNo", "origGateNo", "originalGateNo"):
+        tok = _clean_gate_token(matched_row.get(k))
+        if tok:
+            _append_unique_gate(orig_gates, tok)
+            break
+
+    for k in ("changeGate", "changedGate", "changeNameOfGate"):
+        if k in matched_row and matched_row.get(k) is not None:
+            c_orig, c_chg = _collect_gate_tokens(matched_row.get(k))
+            for g in c_orig:
+                _append_unique_gate(changed_gates, g)
+            for g in c_chg:
+                _append_unique_gate(changed_gates, g)
+
+    for k in ("changeGateNo", "changedGateNo", "newGateNo"):
+        tok = _clean_gate_token(matched_row.get(k))
+        if tok:
+            if tok in changed_gates:
+                changed_gates.remove(tok)
+            changed_gates.append(tok)
+            break
 
     if changed_gates:
         latest = changed_gates[-1]
