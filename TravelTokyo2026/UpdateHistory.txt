@@ -216,3 +216,12 @@ TravelTokyo2026 互動旅遊地圖 — 版本更新歷史紀錄 (Update History)
   - 統一並補齊前後端成田機場登機門異動解析邏輯（extract_nrt_gate_display / extractNaritaGateDisplay）：
       * 依成田官方 BFF API 真實欄位（gate[].gateNo 搭配 gate[].changeGateNo）驗證，並同步補強巢狀 gate 物件（含 {gateNo, changeGateNo}、{nameOfGate, changeNameOfGate}、{gate, changeGate}、{original, changed}）及最外層 changeGateNo 欄位之原登機門與異動後登機門解析。
       * 確保 Python 與 JavaScript 採用一對一對稱解析與空值佔位符過濾邏輯，異動時統一呈現「最新登機門（原 舊登機門）」（如「65（原 63）」）。
+
+--------------------------------------------------------------------------------
+
+[2026-12-13 21:54] 修正日期預覽模式非目標日樣本狀態隔離、中性預覽燈號與全欄位樣本日期標註
+  - 隔離非目標航班日之預覽樣本狀態與航程進度（resolveDualLegFlightStatus / classifyFlightStatus / styles.css）：
+      * 當雙端皆非目標航班日期（或 hasLiveOfficial 為 false）時，不再將其他日期預覽樣本之 statusRaw 當作目標航班正式狀態，主看板統一顯示中性「🧪 日期預覽｜尚無目標航班即時資料」（.fids-status-badge.preview）並將航程進度固定為 0%（加註預覽提示，避免誤認目標航班已起飛或已抵達）。
+      * 當一端為目標航班日期、另一端為預覽樣本時，嚴格維持目標日期資料優先原則，主狀態燈號與進度僅依目標航班日航段判定。
+  - 為預覽樣本之所有動態欄位與狀態明確標註實際樣本日期（refreshAllLiveFlightStatuses / buildOnScreenFidsBoardHtml）：
+      * 針對去程 JX804 與回程 JX801 之預覽樣本航段，於預計時間與時間異動（如「(12/13樣本異動)」）、登機門、報到櫃台、行李轉盤／抵達機門與大廳（如「(12/13樣本)」，並以 .fids-cell-val.is-demo-val 自動換行避免截斷）及底部狀態列（含樣本之已起飛／已抵達／取消／延誤與時間異動明細）全面標明實際樣本日期。

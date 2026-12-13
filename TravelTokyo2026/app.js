@@ -3683,10 +3683,20 @@
     return String(isoStr).trim().slice(5).replace("-", "/");
   }
 
-  function classifyFlightStatus(rawStatusText, flight, nowDate, adsbInfo, hasLiveOfficial) {
+  function classifyFlightStatus(rawStatusText, flight, nowDate, adsbInfo, hasLiveOfficial = true) {
     const s = String(rawStatusText || "").trim();
     const upper = s.toUpperCase();
     const hasInAirAdsb = Boolean(adsbInfo && adsbInfo.inAir);
+
+    // 若明確標記尚無目標航班即時資料（hasLiveOfficial === false），絕不將非目標日期預覽樣本之 statusRaw 當成正式航班狀態（BUG-017G）
+    if (hasLiveOfficial === false && s) {
+      return {
+        badgeText: "🧪 日期預覽｜尚無目標航班即時資料",
+        badgeClass: "preview",
+        progressPct: 0,
+        conflictWarning: ""
+      };
+    }
 
     const dep = new Date(flight.depIso);
     const arr = new Date(flight.arrIso);
@@ -3895,44 +3905,52 @@
   }
 
   // 雙機場（起飛機場 depLeg ＋ 抵達機場 arrLeg）狀態優先序合併器：
-  // 1. 若其中一端為實際目標航班日資料、另一端為不同日預覽樣本，絕不以預覽樣本覆蓋實際航班日狀態（BUG-017F）。
-  // 2. 若兩端在預覽模式下分屬不同日期樣本，不跨日混併狀態，優先以起飛端樣本狀態顯示並由介面標註兩端各自日期。
-  // 3. 同一日航班下：取消 > 抵達端已到達 > 延誤 > 待確認 > 已起飛 > 登機完畢(GATE CLOSE) > 登機中(含 GO TO GATE) > 報到中 > 準點。
+  // 1. 若其中一端為實際目標航班日資料、另一端為不同日預覽樣本，維持目標日期資料優先，絕不以預覽樣本覆蓋（BUG-017F / BUG-017G）。
+  // 2. 若兩端皆非目標航班日期（僅有預覽樣本），絕不將預覽樣本狀態或進度作為目標航班正式狀態，統一回傳中性「日期預覽｜尚無目標航班即時資料」與 0% 進度（BUG-017G）。
+  // 3. 雙端皆為目標航班日資料時：取消 > 抵達端已到達 > 延誤 > 待確認 > 已起飛 > 登機完畢(GATE CLOSE) > 登機中(含 GO TO GATE) > 報到中 > 準點。
   function resolveDualLegFlightStatus(depLeg, arrLeg, flight, nowDate, adsbInfo, hasLiveOfficial) {
-    const depRaw = depLeg && depLeg.statusRaw ? String(depLeg.statusRaw).trim() : "";
-    const arrRaw = arrLeg && arrLeg.statusRaw ? String(arrLeg.statusRaw).trim() : "";
+    const depHasLeg = Boolean(depLeg && typeof depLeg === "object");
+    const arrHasLeg = Boolean(arrLeg && typeof arrLeg === "object");
+    const depRaw = depHasLeg && depLeg.statusRaw ? String(depLeg.statusRaw).trim() : "";
+    const arrRaw = arrHasLeg && arrLeg.statusRaw ? String(arrLeg.statusRaw).trim() : "";
 
-    const depMatchesTarget = Boolean(depLeg && depLeg.schedDateIso === flight.flightDate);
-    const arrMatchesTarget = Boolean(arrLeg && arrLeg.schedDateIso === flight.flightDate);
+    const depMatchesTarget = Boolean(
+      depHasLeg && !depLeg.isDemoSample && depLeg.schedDateIso === flight.flightDate
+    );
+    const arrMatchesTarget = Boolean(
+      arrHasLeg && !arrLeg.isDemoSample && arrLeg.schedDateIso === flight.flightDate
+    );
+
     if (depMatchesTarget && !arrMatchesTarget) {
       return classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, true);
     }
     if (arrMatchesTarget && !depMatchesTarget) {
       return classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, true);
     }
+    if (!depMatchesTarget && !arrMatchesTarget) {
+      if (depHasLeg || arrHasLeg) {
+        return {
+          badgeText: "🧪 日期預覽｜尚無目標航班即時資料",
+          badgeClass: "preview",
+          progressPct: 0,
+          conflictWarning: ""
+        };
+      }
+      return classifyFlightStatus("", flight, nowDate, adsbInfo, false);
+    }
 
     if (!depRaw && !arrRaw) {
-      return classifyFlightStatus("", flight, nowDate, adsbInfo, hasLiveOfficial);
+      return classifyFlightStatus("", flight, nowDate, adsbInfo, true);
     }
     if (depRaw && !arrRaw) {
-      return classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
+      return classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, true);
     }
     if (!depRaw && arrRaw) {
-      return classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
+      return classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, true);
     }
 
-    if (
-      depLeg &&
-      arrLeg &&
-      depLeg.schedDateIso &&
-      arrLeg.schedDateIso &&
-      depLeg.schedDateIso !== arrLeg.schedDateIso
-    ) {
-      return classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
-    }
-
-    const cDep = classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
-    const cArr = classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
+    const cDep = classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, true);
+    const cArr = classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, true);
 
     if (cDep.badgeClass === "cancelled") return cDep;
     if (cArr.badgeClass === "cancelled") return cArr;
@@ -4576,59 +4594,151 @@
         ? `桃機 ${depTermShort} ➔ 成田 ${arrTermShort}`
         : `成田 ${depTermShort} ➔ 桃機 ${arrTermShort}`;
 
+      const depIsDemo = Boolean(
+        depLeg && (depLeg.isDemoSample || (depLeg.schedDateIso && depLeg.schedDateIso !== f.flightDate))
+      );
+      const arrIsDemo = Boolean(
+        arrLeg && (arrLeg.isDemoSample || (arrLeg.schedDateIso && arrLeg.schedDateIso !== f.flightDate))
+      );
+      const hasAnyDemoLeg = depIsDemo || arrIsDemo;
+      const isDemoSample = Boolean(
+        anyLeg && (!depLeg || depIsDemo) && (!arrLeg || arrIsDemo)
+      );
+      const hasLiveOfficial = Boolean(
+        (depLeg && !depIsDemo) || (arrLeg && !arrIsDemo)
+      );
+
+      const depSampleDate = depLeg && depLeg.schedDateIso ? depLeg.schedDateIso : "";
+      const arrSampleDate = arrLeg && arrLeg.schedDateIso ? arrLeg.schedDateIso : "";
+      const depSampleShort = depSampleDate
+        ? formatIsoShortMonthDay(depSampleDate) || depSampleDate
+        : "";
+      const arrSampleShort = arrSampleDate
+        ? formatIsoShortMonthDay(arrSampleDate) || arrSampleDate
+        : "";
+      const depStatusRaw = depLeg && depLeg.statusRaw ? String(depLeg.statusRaw).trim() : "";
+      const arrStatusRaw = arrLeg && arrLeg.statusRaw ? String(arrLeg.statusRaw).trim() : "";
+
+      const tagDemoVal = (val, isDemoLeg, shortDateStr) => {
+        if (!val || val === "待公布") return val || "待公布";
+        return isDemoLeg && shortDateStr ? `${val} (${shortDateStr}樣本)` : val;
+      };
+
       let gateLabel;
       let gateTooltip;
       let gate = "待公布";
+      let gateIsDemo = false;
       let counterOrBaggageLabel;
       let counterOrBaggageVal;
+      let cbIsDemo = false;
       let fourthCellLabel;
       let fourthCellVal;
+      let fourthIsDemo = false;
 
-      const knownAircraft =
-        (depLeg && depLeg.aircraft) || (arrLeg && arrLeg.aircraft) || "星宇客機";
+      const targetLegAircraft =
+        (depLeg && !depIsDemo && depLeg.aircraft) ||
+        (arrLeg && !arrIsDemo && arrLeg.aircraft) ||
+        "";
+      const demoAircraftLeg = !targetLegAircraft
+        ? (depLeg && depIsDemo && depLeg.aircraft ? depLeg : null) ||
+          (arrLeg && arrIsDemo && arrLeg.aircraft ? arrLeg : null)
+        : null;
+      const demoAircraftShort =
+        demoAircraftLeg && demoAircraftLeg.schedDateIso
+          ? formatIsoShortMonthDay(demoAircraftLeg.schedDateIso) || demoAircraftLeg.schedDateIso
+          : "";
+      const knownAircraft = targetLegAircraft
+        ? targetLegAircraft
+        : demoAircraftLeg
+        ? tagDemoVal(demoAircraftLeg.aircraft, true, demoAircraftShort)
+        : "星宇客機";
 
       if (isOutbound) {
         // 去程 JX804：桃園出發 (depLeg=TPE) ➔ 成田抵達 (arrLeg=NRT)
         gateLabel = "桃園出發登機門";
         gateTooltip = "桃園國際機場出境登機門";
-        gate = (depLeg && depLeg.gate) || "待公布";
+        if (depLeg && depLeg.gate) {
+          gate = tagDemoVal(depLeg.gate, depIsDemo, depSampleShort);
+          gateIsDemo = depIsDemo;
+        } else {
+          gate = "待公布";
+        }
 
         counterOrBaggageLabel = "桃園報到櫃台";
-        counterOrBaggageVal =
-          depLeg && depLeg.counter ? `${depLeg.counter} 櫃台` : "星宇 5 號櫃台";
+        if (depLeg && depLeg.counter) {
+          counterOrBaggageVal = tagDemoVal(`${depLeg.counter} 櫃台`, depIsDemo, depSampleShort);
+          cbIsDemo = depIsDemo;
+        } else {
+          counterOrBaggageVal = "星宇 5 號櫃台";
+        }
 
         const nrtArrParts = [];
         if (arrLeg && arrLeg.gate) nrtArrParts.push(`${arrLeg.gate} 門`);
         if (arrLeg && arrLeg.lobby) nrtArrParts.push(arrLeg.lobby);
         if (nrtArrParts.length > 0) {
           fourthCellLabel = "成田抵達機門 / 大廳";
-          fourthCellVal = nrtArrParts.join("・");
+          fourthCellVal = tagDemoVal(nrtArrParts.join("・"), arrIsDemo, arrSampleShort);
+          fourthIsDemo = arrIsDemo;
         } else {
           fourthCellLabel = "成田抵達 / 機型";
-          fourthCellVal = arrLeg ? `成田 ${arrTermShort}（待公布機門）` : knownAircraft;
+          if (arrLeg) {
+            fourthCellVal =
+              arrIsDemo && arrSampleShort
+                ? `成田 ${arrTermShort}（${arrSampleShort}樣本待公布）`
+                : `成田 ${arrTermShort}（待公布機門）`;
+            fourthIsDemo = arrIsDemo;
+          } else {
+            fourthCellVal = knownAircraft;
+            fourthIsDemo = Boolean(demoAircraftLeg);
+          }
         }
       } else {
         // 回程 JX801：成田出發 (depLeg=NRT) ➔ 桃園抵達 (arrLeg=TPE)
-        if (depLeg || !(arrLeg && arrLeg.gate)) {
+        // 若抵達端為目標航班日且已有桃機機門、而起飛端僅為無登機門之預覽樣本時，優先呈現目標日桃機抵達機門（BUG-017G）
+        const preferTargetArrGate = Boolean(
+          arrLeg && !arrIsDemo && arrLeg.gate && (!depLeg || (depIsDemo && !depLeg.gate))
+        );
+        if (!preferTargetArrGate && (depLeg || !(arrLeg && arrLeg.gate))) {
           gateLabel = "成田出發登機門";
           gateTooltip = "東京成田國際機場出境登機門（請併同現場看板確認）";
-          gate = (depLeg && depLeg.gate) || "待公布";
+          if (depLeg && depLeg.gate) {
+            gate = tagDemoVal(depLeg.gate, depIsDemo, depSampleShort);
+            gateIsDemo = depIsDemo;
+          } else {
+            gate = "待公布";
+          }
         } else {
           // 若成田端暫無連線但桃機端已提供入境機門，明確標示「桃園抵達機門」絕不混淆
           gateLabel = "桃園抵達機門";
           gateTooltip = "桃園國際機場入境停靠機門（成田出發登機門請依成田機場現場看板為準）";
-          gate = arrLeg.gate;
+          gate = tagDemoVal(arrLeg.gate, arrIsDemo, arrSampleShort);
+          gateIsDemo = arrIsDemo;
         }
 
         counterOrBaggageLabel = "成田報到櫃台";
-        counterOrBaggageVal =
-          depLeg && depLeg.counter ? `成田 ${depTermShort}・${depLeg.counter} 櫃台` : "待公布";
+        if (depLeg && depLeg.counter) {
+          counterOrBaggageVal = tagDemoVal(
+            `成田 ${depTermShort}・${depLeg.counter} 櫃台`,
+            depIsDemo,
+            depSampleShort
+          );
+          cbIsDemo = depIsDemo;
+        } else {
+          counterOrBaggageVal = "待公布";
+        }
 
         const tpeArrParts = [];
         if (arrLeg && arrLeg.baggage) tpeArrParts.push(`${arrLeg.baggage} 號轉盤`);
-        if (arrLeg && arrLeg.gate && depLeg) tpeArrParts.push(`${arrLeg.gate} 機門`);
+        if (arrLeg && arrLeg.gate && (depLeg && !preferTargetArrGate)) {
+          tpeArrParts.push(`${arrLeg.gate} 機門`);
+        }
         fourthCellLabel = "桃機行李轉盤";
-        fourthCellVal = tpeArrParts.length > 0 ? tpeArrParts.join("・") : "待公布";
+        if (tpeArrParts.length > 0) {
+          fourthCellVal = tagDemoVal(tpeArrParts.join("・"), arrIsDemo, arrSampleShort);
+          fourthIsDemo = arrIsDemo;
+        } else {
+          fourthCellVal = "待公布";
+        }
       }
 
       let sourceName = "表定時刻自動推算（待機場公布即時異動）";
@@ -4643,20 +4753,8 @@
         sourceName = "公開空域 ADS-B 即時航跡";
       }
 
-      const depIsDemo = Boolean(depLeg && depLeg.isDemoSample);
-      const arrIsDemo = Boolean(arrLeg && arrLeg.isDemoSample);
-      const hasAnyDemoLeg = depIsDemo || arrIsDemo;
-      const isDemoSample = Boolean(
-        anyLeg && (!depLeg || depIsDemo) && (!arrLeg || arrIsDemo)
-      );
-      const hasLiveOfficial = Boolean(
-        (depLeg && !depIsDemo) || (arrLeg && !arrIsDemo)
-      );
-
       const depFreshness = evaluateLegFreshness(depLeg, f.depAirportCode, "起飛端");
       const arrFreshness = evaluateLegFreshness(arrLeg, f.arrAirportCode, "抵達端");
-      const depSampleDate = depLeg && depLeg.schedDateIso ? depLeg.schedDateIso : "";
-      const arrSampleDate = arrLeg && arrLeg.schedDateIso ? arrLeg.schedDateIso : "";
       const legsDateMismatch = Boolean(
         depSampleDate && arrSampleDate && depSampleDate !== arrSampleDate
       );
@@ -4683,6 +4781,10 @@
         arrIsDemo,
         depSampleDate,
         arrSampleDate,
+        depSampleShort,
+        arrSampleShort,
+        depStatusRaw,
+        arrStatusRaw,
         legsDateMismatch,
         badgeText: classified.badgeText,
         badgeClass: classified.badgeClass,
@@ -4692,10 +4794,13 @@
         gateLabel,
         gateTooltip,
         gate,
+        gateIsDemo,
         counterOrBaggageLabel,
         counterOrBaggageVal,
+        cbIsDemo,
         fourthCellLabel,
         fourthCellVal,
+        fourthIsDemo,
         aircraft: knownAircraft,
         schedDepClock,
         estDepClock,
@@ -4750,7 +4855,23 @@
     const estArrShortDate = live && live.estArrShortDate ? live.estArrShortDate : "";
     const depChanged = estDep !== schedDep || depDayOffset !== 0;
     const arrChanged = estArr !== schedArr || arrDayOffset !== 0;
-    const pct = live && typeof live.progressPct === "number" ? live.progressPct : 0;
+    const isPurePreview = Boolean(live && (live.isDemoSample || live.badgeClass === "preview"));
+    const pct = isPurePreview
+      ? 0
+      : live && typeof live.progressPct === "number"
+      ? live.progressPct
+      : 0;
+
+    const depIsDemo = Boolean(live && live.depIsDemo);
+    const arrIsDemo = Boolean(live && live.arrIsDemo);
+    const depSampleShort =
+      live && (live.depSampleShort || (live.depSampleDate && formatIsoShortMonthDay(live.depSampleDate)))
+        ? live.depSampleShort || formatIsoShortMonthDay(live.depSampleDate)
+        : "";
+    const arrSampleShort =
+      live && (live.arrSampleShort || (live.arrSampleDate && formatIsoShortMonthDay(live.arrSampleDate)))
+        ? live.arrSampleShort || formatIsoShortMonthDay(live.arrSampleDate)
+        : "";
 
     const depOffsetBadgeHtml =
       depDayOffset !== 0
@@ -4762,11 +4883,30 @@
         : "";
     const depCrossDateHtml =
       depDayOffset !== 0 && estDepShortDate
-        ? `<div class="fids-time-date-alert">${escapeHtml(estDepShortDate)} 起飛</div>`
+        ? `<div class="fids-time-date-alert">${escapeHtml(estDepShortDate)} 起飛${
+            depIsDemo && depSampleShort ? ` (${escapeHtml(depSampleShort)}樣本)` : ""
+          }</div>`
         : "";
     const arrCrossDateHtml =
       arrDayOffset !== 0 && estArrShortDate
-        ? `<div class="fids-time-date-alert">${escapeHtml(estArrShortDate)} 抵達</div>`
+        ? `<div class="fids-time-date-alert">${escapeHtml(estArrShortDate)} 抵達${
+            arrIsDemo && arrSampleShort ? ` (${escapeHtml(arrSampleShort)}樣本)` : ""
+          }</div>`
+        : "";
+
+    const depMainClass = depIsDemo ? "preview-sample" : depChanged ? "changed" : "";
+    const arrMainClass = arrIsDemo ? "preview-sample" : arrChanged ? "changed" : "";
+    const depMainSampleBadgeHtml =
+      depIsDemo && depSampleShort
+        ? ` <span class="fids-sample-inline-tag">(${escapeHtml(depSampleShort)}樣本${
+            depChanged ? "異動" : ""
+          })</span>`
+        : "";
+    const arrMainSampleBadgeHtml =
+      arrIsDemo && arrSampleShort
+        ? ` <span class="fids-sample-inline-tag">(${escapeHtml(arrSampleShort)}樣本${
+            arrChanged ? "異動" : ""
+          })</span>`
         : "";
 
     const terminal =
@@ -4781,31 +4921,44 @@
         ? "桃園國際機場出境登機門"
         : "東京成田國際機場出境登機門（請併同現場看板確認）");
     const gate = (live && live.gate) || "待公布";
+    const gateIsDemo = Boolean(live && live.gateIsDemo);
     const cbLabel =
       (live && live.counterOrBaggageLabel) ||
       (flight.depAirportCode === "TPE" ? "桃園報到櫃台" : "成田報到櫃台");
     const cbVal =
       (live && live.counterOrBaggageVal) ||
       (flight.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布");
+    const cbIsDemo = Boolean(live && live.cbIsDemo);
     const fourthCellLabel =
       (live && live.fourthCellLabel) ||
       (flight.depAirportCode === "TPE" ? "成田抵達 / 機型" : "桃機行李轉盤");
     const fourthCellVal =
       (live && live.fourthCellVal) ||
       (flight.depAirportCode === "TPE" ? "星宇客機" : "待公布");
+    const fourthIsDemo = Boolean(live && live.fourthIsDemo);
 
     const depDemoTagHtml =
-      live && live.depIsDemo && live.depSampleDate
-        ? ` <span style="color:#fbbf24;">(預覽 ${escapeHtml(
-            formatIsoShortMonthDay(live.depSampleDate)
-          )})</span>`
+      depIsDemo && depSampleShort
+        ? ` <span style="color:#fbbf24;">(預覽 ${escapeHtml(depSampleShort)})</span>`
         : "";
     const arrDemoTagHtml =
-      live && live.arrIsDemo && live.arrSampleDate
-        ? ` <span style="color:#fbbf24;">(預覽 ${escapeHtml(
-            formatIsoShortMonthDay(live.arrSampleDate)
-          )})</span>`
+      arrIsDemo && arrSampleShort
+        ? ` <span style="color:#fbbf24;">(預覽 ${escapeHtml(arrSampleShort)})</span>`
         : "";
+
+    const formatLegSampleDetail = (roleText, apCode, sampleDateIso, isDemoLeg, statusRaw, sClock, eClock) => {
+      const statusPart = statusRaw ? escapeHtml(statusRaw) : "無狀態字串";
+      const timeChanged = Boolean(sClock && eClock && sClock !== eClock);
+      const timePart = timeChanged
+        ? `時間異動 ${escapeHtml(sClock)}➔${escapeHtml(eClock)}`
+        : eClock && eClock !== "--:--"
+        ? `預計 ${escapeHtml(eClock)}`
+        : "";
+      const roleKind = isDemoLeg ? "預覽樣本" : "目標航班";
+      return `${roleText} ${escapeHtml(apCode)}〔${escapeHtml(sampleDateIso)} ${roleKind}：${statusPart}${
+        timePart ? `・${timePart}` : ""
+      }〕`;
+    };
 
     const phaseDesc = describeFlightSchedulePhase(flight, dateCtx.now);
     let telemetryLine = escapeHtml(phaseDesc);
@@ -4817,24 +4970,44 @@
       const legDateNotes = [];
       if (live.hasDepLeg && live.depSampleDate) {
         legDateNotes.push(
-          `起飛端 ${escapeHtml(flight.depAirportCode)}：${escapeHtml(live.depSampleDate)}${
-            live.depIsDemo ? "（預覽樣本）" : "（目標日）"
-          }`
+          formatLegSampleDetail(
+            "起飛端",
+            flight.depAirportCode,
+            live.depSampleDate,
+            depIsDemo,
+            live.depStatusRaw,
+            schedDep,
+            estDep
+          )
         );
       }
       if (live.hasArrLeg && live.arrSampleDate) {
         legDateNotes.push(
-          `抵達端 ${escapeHtml(flight.arrAirportCode)}：${escapeHtml(live.arrSampleDate)}${
-            live.arrIsDemo ? "（預覽樣本）" : "（目標日）"
-          }`
+          formatLegSampleDetail(
+            "抵達端",
+            flight.arrAirportCode,
+            live.arrSampleDate,
+            arrIsDemo,
+            live.arrStatusRaw,
+            schedArr,
+            estArr
+          )
         );
       }
-      const mismatchNote = live.legsDateMismatch
-        ? " ⚠️ 兩端目前來自不同日期之航班樣本，僅供看板介面預覽。"
-        : "";
-      telemetryLine = `🧪 <strong>日期預覽模式（目標航班日 ${escapeHtml(
-        flight.flightDate
-      )}）：</strong>${legDateNotes.join(" ｜ ")}${mismatchNote}`;
+      if (isPurePreview) {
+        const mismatchNote = live.legsDateMismatch
+          ? " ⚠️ 兩端來自不同日期樣本；"
+          : " ";
+        telemetryLine = `🧪 <strong>日期預覽模式（目標航班日 ${escapeHtml(
+          flight.flightDate
+        )} 尚無即時資料）：</strong>${legDateNotes.join(" ｜ ")}${mismatchNote}以上樣本狀態與設施僅供連線測試，非目標日實際航班狀態。`;
+      } else {
+        telemetryLine = `🧪 <strong>部分航段預覽（目標航班日 ${escapeHtml(
+          flight.flightDate
+        )}）：</strong>${legDateNotes.join(
+          " ｜ "
+        )} ⚠️ 兩端來自不同日期，主狀態燈號與航程進度以目標航班日資料為準。`;
+      }
     }
 
     const depFresh = live && live.depFreshness ? live.depFreshness : null;
@@ -4894,23 +5067,23 @@
             <div class="fids-airport-col">
               <div class="fids-iata">${escapeHtml(flight.depAirportCode)}</div>
               <div class="fids-city">${flight.depAirportCode === "TPE" ? "台北桃園" : "東京成田"}</div>
-              <div class="fids-time-main ${depChanged ? "changed" : ""}">預計 ${escapeHtml(estDep)}${depOffsetBadgeHtml}</div>
+              <div class="fids-time-main ${depMainClass}">預計 ${escapeHtml(estDep)}${depOffsetBadgeHtml}${depMainSampleBadgeHtml}</div>
               ${depCrossDateHtml}
               <div class="fids-time-sched">表訂 ${escapeHtml(schedDep)}${depDemoTagHtml}</div>
             </div>
 
-            <div class="fids-progress-mid">
+            <div class="fids-progress-mid ${isPurePreview ? "is-preview" : ""}">
               <span class="fids-plane-icon">✈</span>
               <div class="fids-progress-track">
                 <div class="fids-progress-fill" style="width:${pct}%;"></div>
               </div>
-              <span style="font-size:10px;color:#94a3b8;">${escapeHtml(flight.duration)}</span>
+              <span style="font-size:10px;color:#94a3b8;">${escapeHtml(flight.duration)}${isPurePreview ? "（預覽）" : ""}</span>
             </div>
 
             <div class="fids-airport-col right">
               <div class="fids-iata">${escapeHtml(flight.arrAirportCode)}</div>
               <div class="fids-city">${flight.arrAirportCode === "NRT" ? "東京成田" : "台北桃園"}</div>
-              <div class="fids-time-main ${arrChanged ? "changed" : ""}">預計 ${escapeHtml(estArr)}${arrOffsetBadgeHtml}</div>
+              <div class="fids-time-main ${arrMainClass}">預計 ${escapeHtml(estArr)}${arrOffsetBadgeHtml}${arrMainSampleBadgeHtml}</div>
               ${arrCrossDateHtml}
               <div class="fids-time-sched">表訂 ${escapeHtml(schedArr)}${arrDemoTagHtml}</div>
             </div>
@@ -4923,15 +5096,15 @@
             </div>
             <div class="fids-cell" title="${escapeHtml(gateTooltip)}">
               <span class="fids-cell-label">${escapeHtml(gateLabel)}</span>
-              <span class="fids-cell-val">${escapeHtml(gate)}</span>
+              <span class="fids-cell-val ${gateIsDemo ? "is-demo-val" : ""}" title="${escapeHtml(gate)}">${escapeHtml(gate)}</span>
             </div>
             <div class="fids-cell">
               <span class="fids-cell-label">${escapeHtml(cbLabel)}</span>
-              <span class="fids-cell-val" title="${escapeHtml(cbVal)}">${escapeHtml(cbVal)}</span>
+              <span class="fids-cell-val ${cbIsDemo ? "is-demo-val" : ""}" title="${escapeHtml(cbVal)}">${escapeHtml(cbVal)}</span>
             </div>
             <div class="fids-cell">
               <span class="fids-cell-label">${escapeHtml(fourthCellLabel)}</span>
-              <span class="fids-cell-val" title="${escapeHtml(fourthCellVal)}">${escapeHtml(fourthCellVal)}</span>
+              <span class="fids-cell-val ${fourthIsDemo ? "is-demo-val" : ""}" title="${escapeHtml(fourthCellVal)}">${escapeHtml(fourthCellVal)}</span>
             </div>
           </div>
 
