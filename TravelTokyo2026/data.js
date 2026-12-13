@@ -3,17 +3,17 @@ window.TRAVEL_DATA = {
   tripInfo: {
     title: "三零深度東京旅遊｜關東五溫泉巡禮深度八日",
     subtitle: "世界遺產日光・偕樂園・伊香保・輕井澤・箱根富士五湖・西湖里根場・三島大吊橋",
-    tourCode: "26JTD19JXS",
     dateRange: "2026/12/19 (六) ～ 2026/12/26 (六)",
     leader: {
+      maskedOfficialHint: "🔒 官方行程按鈕與連結已隱藏（點選右上眼睛輸入密碼後，與領隊資訊同步顯示）",
       maskedName: "● ● ●（點選右上眼睛輸入密碼顯示）",
       maskedTwPhone: "09●●-●●●-●●●",
       maskedJpPhone: "+81 080-●●●●-●●●●",
       protectedPayload: {
-        saltHex: "ef0b96efafe91303dd410c04412e3889",
+        saltHex: "86dbde9840ac0344a5ea04675e857ccc",
         cipherHex:
-          "f6bee9193fb9865fd65a6fecd48662d7f9f9e1cb2f8621fdbab995ebcba555db830943973a663d03ff363694b730bda6b6a8bc7abeedf444631fec3a59b0718a4fd9fcb65d753d14f35cbd97676701139a4750b91bbaadafaa12cf3def1d05154b5afe8e65f18e60a151bcf38ae8c1a3c2e937f96205d2b565421f795590be910412bb78bfaa55360fec633f725848e3b5c2fb2c27e92dd63740",
-        tagHex: "0803d33b3f8b5d8cce2c54c3b7f521fa39b1bafff8f78edee3ecd97d6d7954e1"
+          "bd9ac6d433fc47f011302e5a6b3bb8f11c9a336076024053061c40605a51f781e870d9af13212e481cf154ca8a53d186b100f54c7fa22eb017c2e3bae2361176b490cf1c0aec354e27e85f887ac1f15ded2b91ac4cd160acecc4782a18f73f72b552d0a061d7f4f1e510cfdf5330919d01ed759238d93c3aba8526700f45b75c84cfc9cd7892e4211b166543a897d4c5434acba224dda4c550260765ea6fce51cc78ab0df2900bc2a69a03c044e92a43231064b5def01ded5abc75d787a2242568642c8c4a79fcb478d7c02046df11b07ec19997a57c7e2243ecf4ee941943ded8d0f46dd46dd449e8",
+        tagHex: "311cd0762e1f0e9531249e88dc5dec89d8f62901229c93f28791bf052859e242"
       }
     },
     meetup: {
@@ -22,7 +22,6 @@ window.TRAVEL_DATA = {
       airlineTel: "(02) 2791-1199",
       escortTel: "第一航廈 0921-809-206（緊急調度 0932-365-795）"
     },
-    officialMeetBaseUrl: "https://www.liontravel.com/html/meet/26/26jtd19jxs.htm",
     flights: [
       {
         id: "flight-jx804",

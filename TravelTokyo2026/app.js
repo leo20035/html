@@ -57,9 +57,10 @@
     countdownTimerId: null,
     nextUpdateSec: 60,
 
-    // Password-Protected Tour Leader Contact State
-    leaderUnlockedData: null, // { name, twPhone, twPhoneDisplay, jpPhone, jpPhoneDisplay } | null
+    // Password-Protected Official Itinerary & Tour Leader Contact State
+    leaderUnlockedData: null, // { name, twPhone, twPhoneDisplay, jpPhone, jpPhoneDisplay, officialMeetBaseUrl } | null
     leaderPromptOpen: false,
+    leaderPromptTarget: "leader", // "official" | "leader"
     leaderPwdError: ""
   };
 
@@ -252,13 +253,16 @@
     return { now, isoDate: `${jst.year}-${jst.month}-${jst.day}`, isSimulated: false };
   }
 
-  // 產生點選當下台灣時區（Asia/Taipei）24 小時制時間戳的官方行程說明會連結 (?YYYYMMDDHHmmssfff)
-  function buildOfficialLionTravelUrl(dateObj) {
+  // 產生點選當下台灣時區（Asia/Taipei）24 小時制時間戳的官方行程說明會連結 (?YYYYMMDDHHmmssfff)，僅於密碼解鎖後取得基底網址
+  function buildOfficialLionTravelUrl(dateObj, baseUrl) {
+    const cleanBase = String(
+      baseUrl ||
+        (state.leaderUnlockedData && state.leaderUnlockedData.officialMeetBaseUrl) ||
+        ""
+    ).trim();
+    if (!cleanBase) return "";
     const tpe = getZonedDateParts(dateObj || new Date(), "Asia/Taipei");
-    const base =
-      (DATA.tripInfo && DATA.tripInfo.officialMeetBaseUrl) ||
-      "https://www.liontravel.com/html/meet/26/26jtd19jxs.htm";
-    return `${base}?${tpe.year}${tpe.month}${tpe.day}${tpe.hour}${tpe.minute}${tpe.second}${tpe.ms}`;
+    return `${cleanBase}?${tpe.year}${tpe.month}${tpe.day}${tpe.hour}${tpe.minute}${tpe.second}${tpe.ms}`;
   }
 
   // 產生以 Google 為優先來源的即時航班狀態查詢網址
@@ -4707,7 +4711,13 @@
 
       const jsonText = new TextDecoder("utf-8").decode(plainBytes);
       const parsed = JSON.parse(jsonText);
-      if (parsed && parsed.name && parsed.twPhone && parsed.jpPhone) {
+      if (
+        parsed &&
+        parsed.name &&
+        parsed.twPhone &&
+        parsed.jpPhone &&
+        parsed.officialMeetBaseUrl
+      ) {
         return parsed;
       }
     } catch (_) {
@@ -4716,13 +4726,102 @@
     return null;
   }
 
+  function getEyeSvgMarkup(isOff) {
+    if (isOff) {
+      return `<svg class="leader-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+    }
+    return `<svg class="leader-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  }
+
+  function buildPrivateUnlockFormHtml() {
+    return `
+      <form id="leaderUnlockForm" class="leader-unlock-box" autocomplete="off">
+        <div class="leader-unlock-row">
+          <input
+            type="password"
+            id="leaderPasswordInput"
+            class="leader-pwd-input"
+            placeholder="請輸入密碼同步顯示官方行程與領隊資訊"
+            autocapitalize="none"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+          />
+          <button type="submit" class="leader-pwd-submit-btn">確認</button>
+          <button type="button" id="cancelLeaderPwdBtn" class="leader-pwd-cancel-btn">取消</button>
+        </div>
+        ${
+          state.leaderPwdError
+            ? `<div class="leader-pwd-error" role="alert">${escapeHtml(state.leaderPwdError)}</div>`
+            : ""
+        }
+      </form>
+    `;
+  }
+
+  function buildOfficialLinkCardInnerHtml(info) {
+    const leaderCfg = (info && info.leader) || {};
+    const unlocked = state.leaderUnlockedData;
+    const isUnlocked = Boolean(unlocked && unlocked.officialMeetBaseUrl);
+
+    const headerHtml = `
+      <div class="leader-card-header">
+        <h3>📘 26jtd19jxs官方說明會與完整行程資訊</h3>
+        <button
+          type="button"
+          id="toggleOfficialVisibilityBtn"
+          data-private-target="official"
+          class="leader-eye-btn ${isUnlocked ? "unlocked" : ""}"
+          title="${isUnlocked ? "同步隱藏官方行程連結與領隊資訊" : "點選眼睛圖示輸入密碼，同步顯示官方行程連結與領隊資訊"}"
+          aria-label="${isUnlocked ? "同步隱藏官方行程連結與領隊資訊" : "點選眼睛圖示輸入密碼，同步顯示官方行程連結與領隊資訊"}"
+        >
+          ${getEyeSvgMarkup(isUnlocked)}
+          <span>${isUnlocked ? "隱藏" : "顯示"}</span>
+        </button>
+      </div>
+    `;
+
+    if (isUnlocked) {
+      const initialOfficialUrl = buildOfficialLionTravelUrl(new Date(), unlocked.officialMeetBaseUrl);
+      return `
+        ${headerHtml}
+        <div style="font-size:12.5px;color:#334155;">
+          點選下方按鈕將自動帶入當下最新 24 小時制時間戳記，開啟官方線上說明會與行程表：
+        </div>
+        <a
+          id="officialItineraryLink"
+          class="official-itinerary-btn"
+          href="${escapeHtml(initialOfficialUrl)}"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          🔗 開啟官方行程資訊（即時最新連結）
+        </a>
+        <div id="officialLinkPreview" style="font-size:11px;color:#64748b;margin-top:6px;word-break:break-all;">
+          連結格式：${escapeHtml(unlocked.officialMeetBaseUrl)}?[點選當下24小時制時間]
+        </div>
+      `;
+    }
+
+    const maskedHint =
+      leaderCfg.maskedOfficialHint ||
+      "🔒 官方行程按鈕與連結已隱藏（點選右上眼睛輸入密碼後，與領隊資訊同步顯示）";
+    const promptHtml =
+      state.leaderPromptOpen && state.leaderPromptTarget === "official"
+        ? buildPrivateUnlockFormHtml()
+        : "";
+
+    return `
+      ${headerHtml}
+      <div class="leader-masked-val" style="font-size:12.5px;">${escapeHtml(maskedHint)}</div>
+      ${promptHtml}
+    `;
+  }
+
   function buildLeaderContactInnerHtml(info) {
     const leaderCfg = (info && info.leader) || {};
     const unlocked = state.leaderUnlockedData;
     const isUnlocked = Boolean(unlocked);
-
-    const eyeOpenSvg = `<svg class="leader-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
-    const eyeOffSvg = `<svg class="leader-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
 
     const headerHtml = `
       <div class="leader-card-header">
@@ -4730,11 +4829,12 @@
         <button
           type="button"
           id="toggleLeaderVisibilityBtn"
+          data-private-target="leader"
           class="leader-eye-btn ${isUnlocked ? "unlocked" : ""}"
-          title="${isUnlocked ? "隱藏領隊姓名與電話" : "點選眼睛圖示輸入密碼顯示領隊姓名與電話"}"
-          aria-label="${isUnlocked ? "隱藏領隊姓名與電話" : "點選眼睛圖示輸入密碼顯示領隊姓名與電話"}"
+          title="${isUnlocked ? "同步隱藏領隊姓名電話與官方行程連結" : "點選眼睛圖示輸入密碼，同步顯示領隊資訊與官方行程連結"}"
+          aria-label="${isUnlocked ? "同步隱藏領隊姓名電話與官方行程連結" : "點選眼睛圖示輸入密碼，同步顯示領隊資訊與官方行程連結"}"
         >
-          ${isUnlocked ? eyeOffSvg : eyeOpenSvg}
+          ${getEyeSvgMarkup(isUnlocked)}
           <span>${isUnlocked ? "隱藏" : "顯示"}</span>
         </button>
       </div>
@@ -4756,32 +4856,10 @@
     const maskedName = leaderCfg.maskedName || "● ● ●（點選右上眼睛輸入密碼顯示）";
     const maskedTw = leaderCfg.maskedTwPhone || "09●●-●●●-●●●";
     const maskedJp = leaderCfg.maskedJpPhone || "+81 080-●●●●-●●●●";
-
-    const promptHtml = state.leaderPromptOpen
-      ? `
-        <form id="leaderUnlockForm" class="leader-unlock-box" autocomplete="off">
-          <div class="leader-unlock-row">
-            <input
-              type="password"
-              id="leaderPasswordInput"
-              class="leader-pwd-input"
-              placeholder="請輸入密碼顯示領隊資訊"
-              autocapitalize="none"
-              autocomplete="off"
-              autocorrect="off"
-              spellcheck="false"
-            />
-            <button type="submit" class="leader-pwd-submit-btn">確認</button>
-            <button type="button" id="cancelLeaderPwdBtn" class="leader-pwd-cancel-btn">取消</button>
-          </div>
-          ${
-            state.leaderPwdError
-              ? `<div class="leader-pwd-error" role="alert">${escapeHtml(state.leaderPwdError)}</div>`
-              : ""
-          }
-        </form>
-      `
-      : "";
+    const promptHtml =
+      state.leaderPromptOpen && state.leaderPromptTarget !== "official"
+        ? buildPrivateUnlockFormHtml()
+        : "";
 
     return `
       ${headerHtml}
@@ -4792,42 +4870,77 @@
     `;
   }
 
-  function renderLeaderCardInModal(options = {}) {
-    const cardEl = document.getElementById("leaderContactCard");
-    if (!cardEl) return;
-    cardEl.innerHTML = buildLeaderContactInnerHtml(DATA.tripInfo);
-    bindLeaderCardActions(cardEl, options);
+  function bindOfficialItineraryLinkActions() {
+    const officialLinkEl = document.getElementById("officialItineraryLink");
+    const previewEl = document.getElementById("officialLinkPreview");
+    if (!officialLinkEl) return;
+
+    const refreshOfficialHref = () => {
+      const dynamicUrl = buildOfficialLionTravelUrl(new Date());
+      if (!dynamicUrl) return;
+      officialLinkEl.href = dynamicUrl;
+      if (previewEl) {
+        previewEl.textContent = `已更新點選時間連結：${dynamicUrl}`;
+      }
+    };
+    officialLinkEl.addEventListener("pointerdown", refreshOfficialHref);
+    officialLinkEl.addEventListener("mousedown", refreshOfficialHref);
+    officialLinkEl.addEventListener("touchstart", refreshOfficialHref, { passive: true });
+    officialLinkEl.addEventListener("focus", refreshOfficialHref);
+    officialLinkEl.addEventListener("contextmenu", refreshOfficialHref);
+    officialLinkEl.addEventListener("click", refreshOfficialHref);
   }
 
-  function bindLeaderCardActions(cardEl, options = {}) {
-    if (!cardEl) return;
-    const toggleBtn = cardEl.querySelector("#toggleLeaderVisibilityBtn");
-    if (toggleBtn) {
+  function renderProtectedModalCards(options = {}) {
+    const officialCardEl = document.getElementById("officialLinkCard");
+    const leaderCardEl = document.getElementById("leaderContactCard");
+    if (officialCardEl) {
+      officialCardEl.innerHTML = buildOfficialLinkCardInnerHtml(DATA.tripInfo);
+    }
+    if (leaderCardEl) {
+      leaderCardEl.innerHTML = buildLeaderContactInnerHtml(DATA.tripInfo);
+    }
+    bindProtectedModalActions(options);
+  }
+
+  function bindProtectedModalActions(options = {}) {
+    bindOfficialItineraryLinkActions();
+
+    const modalBody = document.getElementById("tripModalBody");
+    if (!modalBody) return;
+
+    modalBody.querySelectorAll("[data-private-target]").forEach((toggleBtn) => {
       toggleBtn.addEventListener("click", () => {
+        const target = toggleBtn.getAttribute("data-private-target") || "leader";
         if (state.leaderUnlockedData) {
           state.leaderUnlockedData = null;
           state.leaderPromptOpen = false;
           state.leaderPwdError = "";
-          renderLeaderCardInModal();
+          renderProtectedModalCards();
         } else {
-          state.leaderPromptOpen = !state.leaderPromptOpen;
+          if (state.leaderPromptOpen && state.leaderPromptTarget === target) {
+            state.leaderPromptOpen = false;
+          } else {
+            state.leaderPromptOpen = true;
+            state.leaderPromptTarget = target;
+          }
           state.leaderPwdError = "";
-          renderLeaderCardInModal({ focusInput: state.leaderPromptOpen });
+          renderProtectedModalCards({ focusInput: state.leaderPromptOpen });
         }
       });
-    }
+    });
 
-    const cancelBtn = cardEl.querySelector("#cancelLeaderPwdBtn");
+    const cancelBtn = modalBody.querySelector("#cancelLeaderPwdBtn");
     if (cancelBtn) {
       cancelBtn.addEventListener("click", () => {
         state.leaderPromptOpen = false;
         state.leaderPwdError = "";
-        renderLeaderCardInModal();
+        renderProtectedModalCards();
       });
     }
 
-    const formEl = cardEl.querySelector("#leaderUnlockForm");
-    const inputEl = cardEl.querySelector("#leaderPasswordInput");
+    const formEl = modalBody.querySelector("#leaderUnlockForm");
+    const inputEl = modalBody.querySelector("#leaderPasswordInput");
     if (formEl && inputEl) {
       formEl.addEventListener("submit", (e) => {
         e.preventDefault();
@@ -4837,10 +4950,10 @@
           state.leaderUnlockedData = unlocked;
           state.leaderPromptOpen = false;
           state.leaderPwdError = "";
-          renderLeaderCardInModal();
+          renderProtectedModalCards();
         } else {
           state.leaderPwdError = "❌ 密碼錯誤，請重新輸入";
-          renderLeaderCardInModal({ focusInput: true });
+          renderProtectedModalCards({ focusInput: true });
         }
       });
 
@@ -4918,26 +5031,9 @@
       })
       .join("");
 
-    const initialOfficialUrl = buildOfficialLionTravelUrl(new Date());
-
     body.innerHTML = `
-      <div class="info-card official-link-card">
-        <h3>📘 官方說明會與完整行程資訊</h3>
-        <div style="font-size:12.5px;color:#334155;">
-          點選下方按鈕將自動帶入當下最新 24 小時制時間戳記，開啟雄獅旅遊官方線上說明會與行程表：
-        </div>
-        <a
-          id="officialItineraryLink"
-          class="official-itinerary-btn"
-          href="${escapeHtml(initialOfficialUrl)}"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          🔗 開啟官方行程資訊（即時最新連結）
-        </a>
-        <div id="officialLinkPreview" style="font-size:11px;color:#64748b;margin-top:6px;word-break:break-all;">
-          連結格式：https://www.liontravel.com/html/meet/26/26jtd19jxs.htm?[點選當下24小時制時間]
-        </div>
+      <div class="info-card official-link-card" id="officialLinkCard">
+        ${buildOfficialLinkCardInnerHtml(info)}
       </div>
 
       <div class="info-card" id="leaderContactCard">
@@ -4967,26 +5063,7 @@
       </div>
     `;
 
-    // 綁定官方行程連結：在點選當下即時計算 24 小時制 YYYYMMDDHHmmssfff 時間戳記
-    const officialLinkEl = document.getElementById("officialItineraryLink");
-    const previewEl = document.getElementById("officialLinkPreview");
-    if (officialLinkEl) {
-      const refreshOfficialHref = () => {
-        const dynamicUrl = buildOfficialLionTravelUrl(new Date());
-        officialLinkEl.href = dynamicUrl;
-        if (previewEl) {
-          previewEl.textContent = `已更新點選時間連結：${dynamicUrl}`;
-        }
-      };
-      officialLinkEl.addEventListener("pointerdown", refreshOfficialHref);
-      officialLinkEl.addEventListener("mousedown", refreshOfficialHref);
-      officialLinkEl.addEventListener("touchstart", refreshOfficialHref, { passive: true });
-      officialLinkEl.addEventListener("focus", refreshOfficialHref);
-      officialLinkEl.addEventListener("contextmenu", refreshOfficialHref);
-      officialLinkEl.addEventListener("click", refreshOfficialHref);
-    }
-
-    bindLeaderCardActions(document.getElementById("leaderContactCard"), {
+    bindProtectedModalActions({
       draftValue: prevDraftPwd,
       focusInput: hadInputFocus
     });
