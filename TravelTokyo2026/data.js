@@ -5,22 +5,21 @@ window.TRAVEL_DATA = {
     subtitle: "世界遺產日光・偕樂園・伊香保・輕井澤・箱根富士五湖・西湖里根場・三島大吊橋",
     dateRange: "2026/12/19 (六) ～ 2026/12/26 (六)",
     leader: {
-      maskedOfficialHint: "🔒 官方行程按鈕與連結已隱藏（點選右上眼睛輸入密碼後，與領隊資訊同步顯示）",
+      maskedOfficialHint: "🔒 官方行程按鈕已隱藏（請由下方「領隊與緊急聯絡資訊」點選眼睛輸入密碼一併顯示）",
       maskedName: "● ● ●（點選右上眼睛輸入密碼顯示）",
       maskedTwPhone: "09●●-●●●-●●●",
       maskedJpPhone: "+81 080-●●●●-●●●●",
       protectedPayload: {
-        saltHex: "86dbde9840ac0344a5ea04675e857ccc",
+        saltHex: "081788f03b44ff2cc092b54e8f9d1834",
         cipherHex:
-          "bd9ac6d433fc47f011302e5a6b3bb8f11c9a336076024053061c40605a51f781e870d9af13212e481cf154ca8a53d186b100f54c7fa22eb017c2e3bae2361176b490cf1c0aec354e27e85f887ac1f15ded2b91ac4cd160acecc4782a18f73f72b552d0a061d7f4f1e510cfdf5330919d01ed759238d93c3aba8526700f45b75c84cfc9cd7892e4211b166543a897d4c5434acba224dda4c550260765ea6fce51cc78ab0df2900bc2a69a03c044e92a43231064b5def01ded5abc75d787a2242568642c8c4a79fcb478d7c02046df11b07ec19997a57c7e2243ecf4ee941943ded8d0f46dd46dd449e8",
-        tagHex: "311cd0762e1f0e9531249e88dc5dec89d8f62901229c93f28791bf052859e242"
+          "6729dd17c4a35b615e1825c709e9561df8b103227d64e88006b495c5cfaf6fe07c22cb948bf65844a239dac3cb334e02105ba187e1891bda7030bed8cea24b5d806b7a13e6a8297218158cecfd7eacd1235f8a1e78987c20de9f11335a7f65561e593b4aebbf5cb7449f4afcb31984874cb4c691910efa654bb407fc5cee66571ad2a4c985b34b9fd9cea4f63209cea45c6c6115447abb0e23850992bd45b27348a856de68bf779e77842b1be9d348b899000284562652ce92b861c32f0220631871ac2753dc0c8ec58e6e4908b1573179c67141f0b9f4d2afc638e860681db25743430879db8e60e338bda0736a0acbc32c8a44436b96f9cb68af9138c26a899d54f56d261cb56bb80a416b3d55f1b5bdb0eff21f6dbe020cf8cbca9874edea8db618ef5326bd4358a4a8fadedc29a4ce1fca7c93a4fe9e18e08a32050c53a082b90fee0207c070a8c912336c8a386d4a99e81c0c21d44e426b78472ee00cc7eb71e5229c36eec2992f261a8a29233f939e00afd54aef",
+        tagHex: "0f82c4a2b260915a3f483e9c15209cfc4868101d432c4ef3a154c532dd024dee"
       }
     },
     meetup: {
       time: "2026/12/19 (六) 12:30",
       location: "桃園國際機場 第一航廈 星宇航空 5 號櫃台",
-      airlineTel: "(02) 2791-1199",
-      escortTel: "第一航廈 0921-809-206（緊急調度 0932-365-795）"
+      maskedEscortLine: "第一航廈 09●●-●●●-●●●（緊急調度 09●●-●●●-●●●）"
     },
     flights: [
       {
