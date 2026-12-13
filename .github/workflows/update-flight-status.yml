@@ -1,4 +1,4 @@
-name: Update Taoyuan Airport Flight Status (JX804 & JX801)
+name: Update Dual-Airport Flight Status (TPE Taoyuan + NRT Narita)
 
 on:
   workflow_dispatch:
@@ -8,8 +8,9 @@ on:
       - master
     paths:
       - ".github/workflows/update-flight-status.yml"
+      - ".github/scripts/**"
   schedule:
-    # 僅於去程 (12/18~12/20 TPE) 與回程 (12/25~12/27 TPE) 對應 UTC 日期每 15 分鐘同步一次，避開非航班日
+    # 僅於去程 (12/18~12/20) 與回程 (12/25~12/27) 對應 UTC 日期每 15 分鐘同步一次，避開非航班日
     - cron: "*/15 * 17-20,24-27 12 *"
 
 permissions:
@@ -26,144 +27,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch Taoyuan Airport Official FIDS (a_flight_v4.txt)
-        run: |
-          python3 - << 'EOF'
-          import json
-          import os
-          import re
-          import time
-          import urllib.request
-          from datetime import datetime, timezone
-          from email.utils import parsedate_to_datetime
-
-          URL = "https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt"
-          HEADERS = {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-              "Accept": "text/plain,*/*;q=0.9"
-          }
-          raw_bytes = None
-          official_published_iso = None
-          last_err = None
-          for attempt in range(3):
-              try:
-                  req = urllib.request.Request(URL, headers=HEADERS)
-                  with urllib.request.urlopen(req, timeout=25) as resp:
-                      raw_bytes = resp.read()
-                      lm_hdr = resp.headers.get("Last-Modified")
-                      if lm_hdr:
-                          try:
-                              lm_dt = parsedate_to_datetime(lm_hdr)
-                              if lm_dt is not None:
-                                  if lm_dt.tzinfo is None:
-                                      lm_dt = lm_dt.replace(tzinfo=timezone.utc)
-                                  official_published_iso = lm_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                          except Exception:
-                              official_published_iso = None
-                  break
-              except Exception as err:
-                  last_err = err
-                  time.sleep(2 * (attempt + 1))
-          if raw_bytes is None:
-              raise RuntimeError(f"Failed to fetch Taoyuan FIDS after 3 attempts: {last_err}")
-
-          text = raw_bytes.decode("big5", errors="ignore")
-          flights = {}
-
-          def fmt_clock(val):
-              m = re.search(r"(\d{1,2}:\d{2})", (val or "").strip())
-              return m.group(1).zfill(5) if m else ""
-
-          for line in text.splitlines():
-              cols = [c.strip() for c in line.split(",")]
-              if len(cols) < 14:
-                  continue
-              terminal, direction, carrier = cols[0], cols[1].upper(), cols[2].upper()
-              fnum = cols[4].lstrip("0")
-              if carrier != "JX":
-                  continue
-              code = f"JX{fnum}"
-              if code == "JX804" and direction != "D":
-                  continue
-              if code == "JX801" and direction != "A":
-                  continue
-              if code not in ("JX804", "JX801"):
-                  continue
-
-              sched_date = cols[6].replace("/", "-")
-              est_date = cols[8].replace("/", "-")
-              sched_clock = fmt_clock(cols[7])
-              est_clock = fmt_clock(cols[9]) or sched_clock
-
-              # 優先保留實際旅遊航班日 (2026-12-19 / 2026-12-26)，否則保留最新一筆供測試預覽
-              target_date = "2026-12-19" if code == "JX804" else "2026-12-26"
-              prev = flights.get(code)
-              if prev and prev.get("schedDateIso") == target_date and sched_date != target_date:
-                  continue
-
-              flights[code] = {
-                  "terminal": f"T{terminal} 第{'一' if terminal == '1' else '二'}航廈" if terminal else "T1 第一航廈",
-                  "direction": direction,
-                  "code": code,
-                  "gate": cols[5],
-                  "schedDateIso": sched_date,
-                  "schedClock": sched_clock,
-                  "estDateIso": est_date,
-                  "estClock": est_clock,
-                  "statusRaw": cols[13],
-                  "aircraft": cols[14] if len(cols) > 14 else "",
-                  "baggage": cols[18] if len(cols) > 18 else "",
-                  "counter": cols[19] if len(cols) > 19 else ""
-              }
-
-          # 支援 TravelTokyo2026 為儲存庫子資料夾（即使外層根目錄亦有 index.html）或獨立根目錄兩種結構
-          out_path = "TravelTokyo2026/flight-status.json" if os.path.isdir("TravelTokyo2026") else "flight-status.json"
-
-          now_utc = datetime.now(timezone.utc)
-          is_forced = os.environ.get("GITHUB_EVENT_NAME") in ("workflow_dispatch", "push")
-
-          prev_payload = {}
-          if os.path.exists(out_path):
-              try:
-                  with open(out_path, "r", encoding="utf-8") as f:
-                      prev_payload = json.load(f)
-              except Exception:
-                  prev_payload = {}
-
-          prev_flights = prev_payload.get("flights") or {}
-          data_changed = (prev_flights != flights) or (not prev_payload.get("syncedFromOfficial"))
-
-          has_target_flight = any(
-              (code == "JX804" and rec.get("schedDateIso") == "2026-12-19")
-              or (code == "JX801" and rec.get("schedDateIso") == "2026-12-26")
-              for code, rec in flights.items()
-          )
-
-          # 若航班資料未異動，最多每 60 分鐘更新一次心跳時間（非目標航班日則不重複寫入，避免過度觸發 GitHub Pages 重建）
-          age_minutes = 9999.0
-          prev_ts = prev_payload.get("updatedAt")
-          if prev_ts:
-              try:
-                  prev_dt = datetime.fromisoformat(prev_ts.replace("Z", "+00:00"))
-                  age_minutes = (now_utc - prev_dt).total_seconds() / 60.0
-              except Exception:
-                  age_minutes = 9999.0
-
-          should_write = is_forced or data_changed or (has_target_flight and age_minutes >= 60.0)
-          if not should_write:
-              print("No flight data change and heartbeat still fresh; skipping write to avoid redundant Pages rebuild.")
-          else:
-              payload = {
-                  "updatedAt": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                  "officialPublishedAt": official_published_iso,
-                  "syncedFromOfficial": True,
-                  "source": "桃園國際機場官方即時航班資料 (a_flight_v4.txt)",
-                  "flights": flights
-              }
-              with open(out_path, "w", encoding="utf-8") as f:
-                  json.dump(payload, f, ensure_ascii=False, indent=2)
-              print("Updated", out_path, "with flights:", list(flights.keys()), "changed:", data_changed)
-          EOF
+      - name: Sync Taoyuan (TPE) & Narita (NRT) Official FIDS Providers
+        run: python3 .github/scripts/sync_flights.py
 
       - name: Commit updated flight-status.json if changed
         run: |
