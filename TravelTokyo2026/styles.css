@@ -1933,6 +1933,27 @@ html, body {
   color: #fb923c;
 }
 
+.fids-day-offset {
+  display: inline-block;
+  padding: 1px 5px;
+  margin-left: 3px;
+  border-radius: 4px;
+  background: rgba(234, 88, 12, 0.28);
+  border: 1px solid rgba(251, 146, 60, 0.6);
+  color: #fed7aa;
+  font-size: 10.5px;
+  font-weight: 800;
+  vertical-align: middle;
+}
+
+.fids-time-date-alert {
+  font-size: 11px;
+  font-weight: 700;
+  color: #fdba74;
+  line-height: 1.3;
+  margin-top: 1px;
+}
+
 .fids-time-sched {
   font-size: 10.5px;
   color: #94a3b8;
@@ -1989,6 +2010,8 @@ html, body {
   font-size: 10px;
   color: #94a3b8;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fids-cell-val {

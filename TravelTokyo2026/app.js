@@ -49,6 +49,7 @@
     trackingEnabled: false,
     followUser: false,
     RequestInFlight: false,
+    lastGpsAttemptFailed: false,
     pendingFlyOnGpsFix: false,
     gpsRequestToken: 0,
     userLocation: null,       // { lat, lng, accuracy, updatedAt }
@@ -2407,6 +2408,7 @@
       (position) => {
         if (reqToken !== state.gpsRequestToken) return;
         state.RequestInFlight = false;
+        state.lastGpsAttemptFailed = false;
         const nowMs = Date.now();
         const rawTs =
           position && typeof position.timestamp === "number" ? position.timestamp : 0;
@@ -2469,8 +2471,14 @@
           stopLocationTracking();
           updateGpsStatusUI("error", "定位權限未允許（點選重新授權定位）");
         } else {
+          state.lastGpsAttemptFailed = true;
           state.nextUpdateSec = 60;
-          updateGpsStatusUI("error", "定位訊號取得中，60s 後重試（可點選立即重試）");
+          const retryMsg = state.userLocation
+            ? `定位訊號取得中，${state.nextUpdateSec}s 後重試（目前沿用 ${formatTimeHHMMSS(
+                state.userLocation.updatedAt
+              )} 位置・可點選重試）`
+            : `定位訊號取得中，${state.nextUpdateSec}s 後重試（可點選立即重試）`;
+          updateGpsStatusUI("error", retryMsg);
         }
       },
       {
@@ -2521,11 +2529,19 @@
       }
     }, LOCATION_UPDATE_INTERVAL_MS);
 
-    // 每秒更新倒數顯示，讓使用者清楚看到 60 秒更新週期並可隨時點選即時刷新
+    // 每秒更新倒數顯示，讓使用者清楚看到 60 秒更新週期；若最近一次定位失敗則保留錯誤警示狀態並同步倒數重試秒數
     state.countdownTimerId = setInterval(() => {
       if (!state.trackingEnabled) return;
       state.nextUpdateSec = Math.max(1, state.nextUpdateSec - 1);
-      if (state.userLocation && !state.RequestInFlight) {
+      if (state.RequestInFlight) return;
+      if (state.lastGpsAttemptFailed) {
+        const retryMsg = state.userLocation
+          ? `定位訊號取得中，${state.nextUpdateSec}s 後重試（目前沿用 ${formatTimeHHMMSS(
+              state.userLocation.updatedAt
+            )} 位置・可點選重試）`
+          : `定位訊號取得中，${state.nextUpdateSec}s 後重試（可點選立即重試）`;
+        updateGpsStatusUI("error", retryMsg);
+      } else if (state.userLocation) {
         updateGpsStatusUI(
           "active",
           `定位中（${formatTimeHHMMSS(state.userLocation.updatedAt)}｜${state.nextUpdateSec}s・點選即時更新）`
@@ -2538,6 +2554,7 @@
     state.trackingEnabled = false;
     state.followUser = false;
     state.pendingFlyOnGpsFix = false;
+    state.lastGpsAttemptFailed = false;
     state.gpsRequestToken++;
     state.RequestInFlight = false;
     document.getElementById("followUserBtn").classList.remove("follow-on");
@@ -3576,6 +3593,34 @@
     return m ? m[1].padStart(5, "0") : fallbackStr || "--:--";
   }
 
+  function parseIsoCalendarUtcMs(isoStr) {
+    const s = String(isoStr || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    const parts = s.split("-").map(Number);
+    const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    if (
+      isNaN(dt.getTime()) ||
+      dt.getUTCFullYear() !== parts[0] ||
+      dt.getUTCMonth() !== parts[1] - 1 ||
+      dt.getUTCDate() !== parts[2]
+    ) {
+      return null;
+    }
+    return dt.getTime();
+  }
+
+  function computeIsoDayDiff(baseIso, targetIso) {
+    const b = parseIsoCalendarUtcMs(baseIso);
+    const t = parseIsoCalendarUtcMs(targetIso);
+    if (b == null || t == null) return 0;
+    return Math.round((t - b) / 86400000);
+  }
+
+  function formatIsoShortMonthDay(isoStr) {
+    if (parseIsoCalendarUtcMs(isoStr) == null) return "";
+    return String(isoStr).trim().slice(5).replace("-", "/");
+  }
+
   function classifyFlightStatus(rawStatusText, flight, nowDate, adsbInfo, hasLiveOfficial) {
     const s = String(rawStatusText || "").trim();
     const upper = s.toUpperCase();
@@ -3904,8 +3949,30 @@
     return candidates;
   }
 
+  // 先過濾掉異常未來時間戳（超過 +5 分鐘）或逾時超過 120 分鐘之無效候選，再依 updatedAt 由新到舊排序，避免異常時間戳排第一導致有效備援被略過
+  function selectFreshFlightStatusPayloads(rawPayloads, nowMs = Date.now()) {
+    if (!Array.isArray(rawPayloads)) return [];
+    return rawPayloads
+      .filter((item) => {
+        if (
+          !item ||
+          !item.json ||
+          typeof item.json.flights !== "object" ||
+          item.json.flights === null
+        ) {
+          return false;
+        }
+        if (typeof item.tsMs !== "number" || !Number.isFinite(item.tsMs)) {
+          return false;
+        }
+        const ageMinutes = (nowMs - item.tsMs) / 60000;
+        return ageMinutes >= -5 && ageMinutes <= 120;
+      })
+      .sort((a, b) => b.tsMs - a.tsMs);
+  }
+
   async function fetchTaoyuanOfficialFids(dateCtx) {
-    // 1. 並行讀取 GitHub Raw 最新 main 分支 JSON 與同網域 ./flight-status.json，自動取 updatedAt 最新的一份
+    // 1. 並行讀取 GitHub Raw 最新 main 分支 JSON 與同網域 ./flight-status.json，先驗證時間戳效期再取最新有效版本
     try {
       const candidates = buildFlightStatusJsonCandidates();
       const settled = await Promise.allSettled(
@@ -3920,13 +3987,15 @@
         })
       );
 
-      const validPayloads = settled
+      const nowMs = Date.now();
+      const fulfilledPayloads = settled
         .filter((r) => r.status === "fulfilled" && r.value)
-        .map((r) => r.value)
-        .sort((a, b) => b.tsMs - a.tsMs);
+        .map((r) => r.value);
+      const freshPayloads = selectFreshFlightStatusPayloads(fulfilledPayloads, nowMs);
 
-      if (validPayloads.length > 0) {
-        const best = validPayloads[0];
+      let hasFreshOfficialEmptySync = false;
+      for (let pIdx = 0; pIdx < freshPayloads.length; pIdx++) {
+        const best = freshPayloads[pIdx];
         const json = best.json;
         const officialSyncedAt = new Date(best.tsMs);
         const officialPublishedAt = parseValidOfficialTimestamp(
@@ -3934,33 +4003,35 @@
           24 * 3600 * 1000
         );
         const officialUpdatedAt = officialPublishedAt || officialSyncedAt;
-        const ageMinutes = (Date.now() - best.tsMs) / 60000;
+        const parsed = {};
 
-        if (ageMinutes >= -5 && ageMinutes <= 120) {
-          const parsed = {};
-          (DATA.tripInfo.flights || []).forEach((f) => {
-            const rec = json.flights[f.flightCode];
-            if (rec && (rec.schedDateIso === f.flightDate || (dateCtx && dateCtx.isSimulated))) {
-              parsed[f.id] = {
-                ...rec,
-                officialPublishedAt,
-                officialSyncedAt,
-                officialUpdatedAt,
-                isDemoSample: rec.schedDateIso !== f.flightDate,
-                sourceName: best.isRaw
-                  ? "桃園機場官方資料 (GitHub Raw 即時同步)"
-                  : "桃園機場官方資料 (GitHub 同步)"
-              };
-            }
-          });
-          if (Object.keys(parsed).length > 0) {
-            return parsed;
+        (DATA.tripInfo.flights || []).forEach((f) => {
+          const rec = json.flights[f.flightCode];
+          if (rec && (rec.schedDateIso === f.flightDate || (dateCtx && dateCtx.isSimulated))) {
+            parsed[f.id] = {
+              ...rec,
+              officialPublishedAt,
+              officialSyncedAt,
+              officialUpdatedAt,
+              isDemoSample: rec.schedDateIso !== f.flightDate,
+              sourceName: best.isRaw
+                ? "桃園機場官方資料 (GitHub Raw 即時同步)"
+                : "桃園機場官方資料 (GitHub 同步)"
+            };
           }
-          // 若 GitHub Actions 近期已正常同步但機場尚未發布目標航班日資料，避免重複呼叫第三方代理
-          if (json.syncedFromOfficial && !(dateCtx && dateCtx.isSimulated)) {
-            return parsed;
-          }
+        });
+
+        if (Object.keys(parsed).length > 0) {
+          return parsed;
         }
+        // 若 GitHub Actions 近期已正常同步但機場尚未發布目標航班日資料，記錄狀態避免重複呼叫第三方代理
+        if (json.syncedFromOfficial && !(dateCtx && dateCtx.isSimulated)) {
+          hasFreshOfficialEmptySync = true;
+        }
+      }
+
+      if (hasFreshOfficialEmptySync) {
+        return {};
       }
     } catch (_) {
       // ignore if flight-status.json not generated yet
@@ -4087,9 +4158,14 @@
       let estDepClock = schedDepDefault;
       let schedArrClock = schedArrDefault;
       let estArrClock = schedArrDefault;
+      let depDayOffset = 0;
+      let arrDayOffset = 0;
+      let estDepShortDate = "";
+      let estArrShortDate = "";
       let terminal = f.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2";
+      let gateLabel = f.depAirportCode === "TPE" ? "桃園出發登機門" : "桃園抵達機門";
       let gate = "待公布";
-      let counterOrBaggageLabel = f.depAirportCode === "TPE" ? "報到櫃台" : "抵達轉盤";
+      let counterOrBaggageLabel = f.depAirportCode === "TPE" ? "桃園報到櫃台" : "桃機行李轉盤";
       let counterOrBaggageVal = f.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布";
       let aircraft = "星宇客機";
       let rawStatusText = "";
@@ -4108,6 +4184,12 @@
           terminal = fids.terminal || terminal;
           schedDepClock = fids.schedClock || schedDepDefault;
           estDepClock = fids.estClock || schedDepClock;
+          const baseDepIso = fids.schedDateIso || f.flightDate;
+          const targetDepIso = fids.estDateIso || baseDepIso;
+          depDayOffset = computeIsoDayDiff(baseDepIso, targetDepIso);
+          if (depDayOffset !== 0) {
+            estDepShortDate = formatIsoShortMonthDay(targetDepIso);
+          }
           counterOrBaggageLabel = "桃園報到櫃台";
           counterOrBaggageVal = fids.counter ? `${fids.counter} 櫃台` : "5 號櫃台";
         } else {
@@ -4115,6 +4197,12 @@
           terminal = `成田 T2 ➔ 桃機 ${fids.terminal ? fids.terminal.split(" ")[0] : "T1"}`;
           schedArrClock = fids.schedClock || schedArrDefault;
           estArrClock = fids.estClock || schedArrClock;
+          const baseArrIso = fids.schedDateIso || f.flightDate;
+          const targetArrIso = fids.estDateIso || baseArrIso;
+          arrDayOffset = computeIsoDayDiff(baseArrIso, targetArrIso);
+          if (arrDayOffset !== 0) {
+            estArrShortDate = formatIsoShortMonthDay(targetArrIso);
+          }
           counterOrBaggageLabel = "桃機行李轉盤";
           counterOrBaggageVal = fids.baggage ? `${fids.baggage} 號轉盤` : "待公布";
         }
@@ -4147,14 +4235,19 @@
         progressPct: classified.progressPct,
         conflictWarning: classified.conflictWarning || "",
         terminal,
+        gateLabel,
         gate,
         counterOrBaggageLabel,
         counterOrBaggageVal,
         aircraft,
         schedDepClock,
         estDepClock,
+        depDayOffset,
+        estDepShortDate,
         schedArrClock,
         estArrClock,
+        arrDayOffset,
+        estArrShortDate,
         adsb
       };
     });
@@ -4192,14 +4285,43 @@
     const schedDep = (live && live.schedDepClock) || schedDepDefault;
     const estArr = (live && live.estArrClock) || schedArrDefault;
     const schedArr = (live && live.schedArrClock) || schedArrDefault;
-    const depChanged = estDep !== schedDep;
-    const arrChanged = estArr !== schedArr;
+    const depDayOffset = live && typeof live.depDayOffset === "number" ? live.depDayOffset : 0;
+    const arrDayOffset = live && typeof live.arrDayOffset === "number" ? live.arrDayOffset : 0;
+    const estDepShortDate = live && live.estDepShortDate ? live.estDepShortDate : "";
+    const estArrShortDate = live && live.estArrShortDate ? live.estArrShortDate : "";
+    const depChanged = estDep !== schedDep || depDayOffset !== 0;
+    const arrChanged = estArr !== schedArr || arrDayOffset !== 0;
     const pct = live && typeof live.progressPct === "number" ? live.progressPct : 0;
 
+    const depOffsetBadgeHtml =
+      depDayOffset !== 0
+        ? ` <span class="fids-day-offset">${depDayOffset > 0 ? `+${depDayOffset}` : depDayOffset}日</span>`
+        : "";
+    const arrOffsetBadgeHtml =
+      arrDayOffset !== 0
+        ? ` <span class="fids-day-offset">${arrDayOffset > 0 ? `+${arrDayOffset}` : arrDayOffset}日</span>`
+        : "";
+    const depCrossDateHtml =
+      depDayOffset !== 0 && estDepShortDate
+        ? `<div class="fids-time-date-alert">${escapeHtml(estDepShortDate)} 起飛</div>`
+        : "";
+    const arrCrossDateHtml =
+      arrDayOffset !== 0 && estArrShortDate
+        ? `<div class="fids-time-date-alert">${escapeHtml(estArrShortDate)} 抵達</div>`
+        : "";
+
     const terminal = (live && live.terminal) || (flight.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2");
+    const gateLabel =
+      (live && live.gateLabel) ||
+      (flight.depAirportCode === "TPE" ? "桃園出發登機門" : "桃園抵達機門");
+    const gateTooltip =
+      flight.depAirportCode === "TPE"
+        ? "桃園國際機場出境登機門"
+        : "桃園國際機場入境停靠機門（成田出發登機門請依成田機場現場看板為準）";
     const gate = (live && live.gate) || "待公布";
     const cbLabel =
-      (live && live.counterOrBaggageLabel) || (flight.depAirportCode === "TPE" ? "報到櫃台" : "行李轉盤");
+      (live && live.counterOrBaggageLabel) ||
+      (flight.depAirportCode === "TPE" ? "桃園報到櫃台" : "桃機行李轉盤");
     const cbVal =
       (live && live.counterOrBaggageVal) || (flight.depAirportCode === "TPE" ? "5 號櫃台" : "待公布");
     const aircraft = (live && live.aircraft) || "星宇客機";
@@ -4292,7 +4414,8 @@
             <div class="fids-airport-col">
               <div class="fids-iata">${escapeHtml(flight.depAirportCode)}</div>
               <div class="fids-city">${flight.depAirportCode === "TPE" ? "台北桃園" : "東京成田"}</div>
-              <div class="fids-time-main ${depChanged ? "changed" : ""}">預計 ${escapeHtml(estDep)}</div>
+              <div class="fids-time-main ${depChanged ? "changed" : ""}">預計 ${escapeHtml(estDep)}${depOffsetBadgeHtml}</div>
+              ${depCrossDateHtml}
               <div class="fids-time-sched">表訂 ${escapeHtml(schedDep)}</div>
             </div>
 
@@ -4307,7 +4430,8 @@
             <div class="fids-airport-col right">
               <div class="fids-iata">${escapeHtml(flight.arrAirportCode)}</div>
               <div class="fids-city">${flight.arrAirportCode === "NRT" ? "東京成田" : "台北桃園"}</div>
-              <div class="fids-time-main ${arrChanged ? "changed" : ""}">預計 ${escapeHtml(estArr)}</div>
+              <div class="fids-time-main ${arrChanged ? "changed" : ""}">預計 ${escapeHtml(estArr)}${arrOffsetBadgeHtml}</div>
+              ${arrCrossDateHtml}
               <div class="fids-time-sched">表訂 ${escapeHtml(schedArr)}</div>
             </div>
           </div>
@@ -4317,8 +4441,8 @@
               <span class="fids-cell-label">航廈</span>
               <span class="fids-cell-val" title="${escapeHtml(terminal)}">${escapeHtml(terminal)}</span>
             </div>
-            <div class="fids-cell">
-              <span class="fids-cell-label">登機門 / 機門</span>
+            <div class="fids-cell" title="${escapeHtml(gateTooltip)}">
+              <span class="fids-cell-label">${escapeHtml(gateLabel)}</span>
               <span class="fids-cell-val">${escapeHtml(gate)}</span>
             </div>
             <div class="fids-cell">
