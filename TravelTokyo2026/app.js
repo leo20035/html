@@ -1,0 +1,4816 @@
+(function () {
+  "use strict";
+
+  const DATA = window.TRAVEL_DATA;
+  const LOCATION_UPDATE_INTERVAL_MS = 60000; // 每 60 秒自動更新一次定位
+  const WALK_ROUTE_STORAGE_KEY = "travelTokyo2026_walkRoutes_v1";
+  const WEATHER_STORAGE_KEY = "travelTokyo2026_weather_v1";
+  const HOTEL_ROUTE_CACHE_TTL_MS = 14 * 24 * 3600 * 1000; // 飯店步行路線 localStorage 快取效期 14 天
+  const USER_ROUTE_CACHE_TTL_MS = 2 * 3600 * 1000;        // 目前位置步行路線快取效期 2 小時
+  const ROUTE_RETRY_BACKOFF_MS = [30000, 60000, 120000];  // 失敗指數退避重試：30s -> 60s -> 120s
+  const USER_WALK_ROUTE_MAX_METERS = 2500;                // 目前位置 2.5 公里步行範圍內才規劃街道行人路線
+  const USER_ROUTE_RECALC_MOVE_METERS = 50;               // 位移超過 50 公尺才重新查詢目前位置步行路線（防 GPS 漂移重算）
+  const USER_ROUTE_NEARBY_BATCH_LIMIT = 6;                // 每次背景佇列優先規劃距離最近的 6 間可見超商
+  const USER_ROUTE_CACHE_MAX_ENTRIES = 60;
+
+  // ==================== Application State ====================
+  const state = {
+    selectedDay: "all",       // "all" | 1..8
+    selectedCategory: "all",  // "all" | "hotel" | "spot" | "store" | "airport"
+    selectedPlaceId: null,
+    mapFlyToken: 0,
+    syncMapFilter: true,
+    menuHidden: false,        // true = 純顯示地圖（隱藏選單）
+    todayIso: null,           // YYYY-MM-DD (進網頁當下日期)
+    todayTripDay: null,       // 若處於旅遊期間 12/19~12/26 則為 1..8，否則為 null
+
+    // Live Flight Status State
+    liveFlightData: {},       // keyed by flight.id -> parsed live status object
+    flightRefreshTimerId: null,
+    flightFetchInFlight: false,
+    bannerCollapsed: false,
+    daySummaryCollapsed: false,
+
+    // Live Spot & Hotel Weather State (Open-Meteo JMA + ECMWF)
+    weatherByPlaceId: {},     // keyed by place.id -> raw Open-Meteo forecast payload + fetchedAt
+    weatherFetchedAt: null,
+    weatherFetchInFlight: false,
+    weatherRefreshTimerId: null,
+
+    // Pedestrian Map Walking Route State (OSRM Foot / Valhalla Pedestrian)
+    hotelStoreRoutes: {},     // keyed by `${hotelId}__${storeId}` -> { distanceMeters, durationSeconds, coords, isIndoor }
+    userStoreRoutes: {},      // keyed by `${lat4},${lng4}__${storeId}` -> { distanceMeters, durationSeconds, coords, isIndoor, cachedAt }
+    userRouteAnchor: null,    // { lat, lng } 位移滿 50m 才更新錨點，避免原地 GPS 微幅漂移重複請求 API
+    userRouteQueueRunning: false,
+    routePrefetchRunning: false,
+
+    // Geolocation State
+    trackingEnabled: false,
+    followUser: false,
+    RequestInFlight: false,
+    pendingFlyOnGpsFix: false,
+    gpsRequestToken: 0,
+    userLocation: null,       // { lat, lng, accuracy, updatedAt }
+    pollTimerId: null,
+    countdownTimerId: null,
+    nextUpdateSec: 60,
+
+    // Password-Protected Tour Leader Contact State
+    leaderUnlockedData: null, // { name, twPhone, twPhoneDisplay, jpPhone, jpPhoneDisplay } | null
+    leaderPromptOpen: false,
+    leaderPwdError: ""
+  };
+
+  // Lookup maps
+  const placeById = new Map();
+  DATA.places.forEach((p) => placeById.set(p.id, p));
+
+  const dayByNum = new Map();
+  DATA.days.forEach((d) => dayByNum.set(d.day, d));
+
+  // ==================== Leaflet Map Initialization ====================
+  const osmJapanLayer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+  });
+
+  const cartoVoyagerLayer = L.tileLayer(
+    "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+    {
+      maxZoom: 19,
+      subdomains: "abcd",
+      attribution: '&copy; OpenStreetMap &copy; CARTO'
+    }
+  );
+
+  const esriSatelliteLayer = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    {
+      maxZoom: 18,
+      attribution: "Tiles &copy; Esri"
+    }
+  );
+
+  const map = L.map("map", {
+    center: [35.85, 139.35],
+    zoom: 8,
+    layers: [osmJapanLayer],
+    zoomControl: false
+  });
+
+  L.control.zoom({ position: "topleft" }).addTo(map);
+  L.control.layers(
+    {
+      "🗺️ 日本漢字街道地圖 (OSM)": osmJapanLayer,
+      "🧭 清爽旅遊地圖 (Voyager)": cartoVoyagerLayer,
+      "🛰️ 衛星影像地圖 (Esri)": esriSatelliteLayer
+    },
+    null,
+    { position: "topleft" }
+  ).addTo(map);
+
+  const markersLayer = L.layerGroup().addTo(map);
+  const routeLineLayer = L.layerGroup().addTo(map);
+  const distanceLineLayer = L.layerGroup().addTo(map);
+
+  const markerByPlaceId = new Map();
+  let userMarker = null;
+  let userAccuracyCircle = null;
+
+  // ==================== Utility Functions ====================
+  function escapeHtml(str) {
+    if (str == null) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Haversine 球面直線距離計算（單位：公尺）
+  function calcDistanceMeters(lat1, lng1, lat2, lng2) {
+    const R = 6371000;
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+  }
+
+  function formatDistance(meters) {
+    if (meters == null || isNaN(meters)) return "無法計算";
+    if (meters < 25) {
+      return `約 ${Math.round(meters)} 公尺（館內／緊鄰）`;
+    }
+    if (meters < 1000) {
+      return `約 ${Math.round(meters)} 公尺`;
+    }
+    if (meters < 50000) {
+      return `約 ${(meters / 1000).toFixed(2)} 公里`;
+    }
+    return `約 ${Math.round(meters / 1000).toLocaleString()} 公里`;
+  }
+
+  function formatWalkEstimate(meters) {
+    if (meters == null || isNaN(meters)) return "";
+    if (meters < 25) return "位於飯店原建築或隔壁連通";
+    if (meters <= 2500) {
+      const mins = Math.max(1, Math.round(meters / 75));
+      return `直線預估步行約 ${mins} 分鐘`;
+    }
+    const driveMins = Math.max(3, Math.round(meters / 550));
+    return `距離較遠（預估車程約 ${driveMins} 分鐘）`;
+  }
+
+  function formatTimeHHMMSS(date) {
+    if (!date) return "--:--:--";
+    return date.toTimeString().slice(0, 8);
+  }
+
+  // 取得指定 IANA 時區（Asia/Tokyo 或 Asia/Taipei）之精確年月日與 24 小時制時間欄位
+  function getZonedDateParts(dateObj, timeZone) {
+    const d = dateObj || new Date();
+    try {
+      const fmt = new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23"
+      });
+      const map = {};
+      fmt.formatToParts(d).forEach((p) => {
+        if (p.type !== "literal") map[p.type] = p.value;
+      });
+      if (map.year && map.month && map.day) {
+        const hh = map.hour === "24" ? "00" : map.hour || "00";
+        return {
+          year: map.year,
+          month: map.month,
+          day: map.day,
+          hour: hh,
+          minute: map.minute || "00",
+          second: map.second || "00",
+          ms: String(d.getMilliseconds()).padStart(3, "0")
+        };
+      }
+    } catch (_) {
+      // fallback to device clock if Intl timeZone unavailable
+    }
+    return {
+      year: String(d.getFullYear()),
+      month: String(d.getMonth() + 1).padStart(2, "0"),
+      day: String(d.getDate()).padStart(2, "0"),
+      hour: String(d.getHours()).padStart(2, "0"),
+      minute: String(d.getMinutes()).padStart(2, "0"),
+      second: String(d.getSeconds()).padStart(2, "0"),
+      ms: String(d.getMilliseconds()).padStart(3, "0")
+    };
+  }
+
+  // 取得目前日本行程日期（固定以 Asia/Tokyo 判定當日行程，支援網址 ?date=YYYY-MM-DD 嚴格驗證日期合法性）
+  function getCurrentDateContext() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const override = params.get("date");
+      if (override && /^\d{4}-\d{2}-\d{2}$/.test(override)) {
+        const parts = override.split("-").map(Number);
+        const now = new Date();
+        const simDate = new Date(
+          parts[0],
+          parts[1] - 1,
+          parts[2],
+          now.getHours(),
+          now.getMinutes(),
+          now.getSeconds(),
+          now.getMilliseconds()
+        );
+        // 嚴格檢查曆法日期合法性（避免 2026-02-31 等無效日期溢位）
+        if (
+          !isNaN(simDate.getTime()) &&
+          simDate.getFullYear() === parts[0] &&
+          simDate.getMonth() === parts[1] - 1 &&
+          simDate.getDate() === parts[2]
+        ) {
+          return { now: simDate, isoDate: override, isSimulated: true };
+        }
+      }
+    } catch (_) {
+      // ignore URLSearchParams error
+    }
+    const now = new Date();
+    const jst = getZonedDateParts(now, "Asia/Tokyo");
+    return { now, isoDate: `${jst.year}-${jst.month}-${jst.day}`, isSimulated: false };
+  }
+
+  // 產生點選當下台灣時區（Asia/Taipei）24 小時制時間戳的官方行程說明會連結 (?YYYYMMDDHHmmssfff)
+  function buildOfficialLionTravelUrl(dateObj) {
+    const tpe = getZonedDateParts(dateObj || new Date(), "Asia/Taipei");
+    const base =
+      (DATA.tripInfo && DATA.tripInfo.officialMeetBaseUrl) ||
+      "https://www.liontravel.com/html/meet/26/26jtd19jxs.htm";
+    return `${base}?${tpe.year}${tpe.month}${tpe.day}${tpe.hour}${tpe.minute}${tpe.second}${tpe.ms}`;
+  }
+
+  // 產生以 Google 為優先來源的即時航班狀態查詢網址
+  function getGoogleFlightStatusUrl(flight) {
+    const q = `${flight.flightCode} 航班狀態`;
+    return `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=zh-TW`;
+  }
+
+  // 判斷某航班在指定日期是否處於「前一天、當天、後一天」即時狀態開放期間
+  function getFlightWindowStatus(flight, isoDate) {
+    if (!Array.isArray(flight.statusWindow)) {
+      return { active: false, label: "" };
+    }
+    const idx = flight.statusWindow.indexOf(isoDate);
+    if (idx === -1) {
+      return { active: false, label: "" };
+    }
+    const labels = ["航班前一天", "航班當天", "航班後一天"];
+    return { active: true, windowIndex: idx, label: labels[idx] || "航班期間" };
+  }
+
+  // 根據當下時間與表定起降時間推算航班時程階段提示
+  function describeFlightSchedulePhase(flight, nowDate) {
+    const dep = new Date(flight.depIso);
+    const arr = new Date(flight.arrIso);
+    if (isNaN(dep.getTime()) || isNaN(arr.getTime())) {
+      return "請點擊下方 Google 即時航班狀態查看最新起降與登機門資訊";
+    }
+    const diffToDepMin = Math.round((dep.getTime() - nowDate.getTime()) / 60000);
+    const diffToArrMin = Math.round((arr.getTime() - nowDate.getTime()) / 60000);
+
+    if (diffToDepMin > 180) {
+      const hrs = Math.floor(diffToDepMin / 60);
+      const mins = diffToDepMin % 60;
+      return `🕒 距離表定起飛約 ${hrs} 小時 ${mins} 分｜點擊 Google 即時查詢準點與航廈動態`;
+    }
+    if (diffToDepMin > 0) {
+      return `🟡 即將起飛／報到登機時段（距表定起飛約 ${diffToDepMin} 分鐘）｜請以 Google 即時航班狀態確認最新登機門`;
+    }
+    if (diffToArrMin >= -15) {
+      return `✈️ 表定飛行時段中（預計 ${flight.arrTime} 抵達 ${flight.arrAirportCode}）｜可由 Google 查看即時預計抵達時間`;
+    }
+    return `🛬 已過表定抵達時間（${flight.arrTime}）｜可由 Google 即時航班狀態確認實際降落與航廈資訊`;
+  }
+
+  // 選單隱藏／打開切換（純顯示地圖模式）
+  function setMenuHidden(hidden) {
+    state.menuHidden = Boolean(hidden);
+    const ws = document.getElementById("mainWorkspace");
+    const headerBtn = document.getElementById("toggleMenuHeaderBtn");
+    const mapBtn = document.getElementById("toggleMenuMapBtn");
+
+    ws.classList.toggle("menu-hidden", state.menuHidden);
+
+    if (headerBtn) {
+      headerBtn.classList.toggle("active-toggle", state.menuHidden);
+      headerBtn.textContent = state.menuHidden ? "📋 打開選單" : "🗺️ 純顯示地圖";
+    }
+    if (mapBtn) {
+      mapBtn.classList.toggle("menu-open-cta", state.menuHidden);
+      mapBtn.textContent = state.menuHidden ? "📋 打開行程選單" : "◀ 隱藏選單（純地圖）";
+    }
+
+    map.invalidateSize();
+    setTimeout(() => map.invalidateSize(), 80);
+    setTimeout(() => map.invalidateSize(), 260);
+  }
+
+  function getGoogleMapsUrl(place, travelMode) {
+    if (travelMode) {
+      return `https://www.google.com/maps/dir/?api=1&destination=${place.lat},${place.lng}&travelmode=${travelMode}`;
+    }
+    return `https://www.google.com/maps/search/?api=1&query=${place.lat},${place.lng}`;
+  }
+
+  function getCategoryMeta(cat) {
+    switch (cat) {
+      case "airport":
+        return { icon: "✈️", label: "機場", badgeClass: "badge-airport", zoom: 14 };
+      case "hotel":
+        return { icon: "🏨", label: "住宿飯店", badgeClass: "badge-hotel", zoom: 16 };
+      case "spot":
+        return { icon: "📍", label: "行程景點", badgeClass: "badge-spot", zoom: 15 };
+      case "cvs":
+        return { icon: "🏪", label: "便利超商", badgeClass: "badge-cvs", zoom: 17 };
+      case "supermarket":
+        return { icon: "🛒", label: "大型超市", badgeClass: "badge-supermarket", zoom: 16 };
+      default:
+        return { icon: "📌", label: "地點", badgeClass: "badge-day", zoom: 15 };
+    }
+  }
+
+  function matchesCategoryFilter(place, filterCat) {
+    if (filterCat === "all") return true;
+    if (filterCat === "store") {
+      return place.category === "cvs" || place.category === "supermarket";
+    }
+    return place.category === filterCat;
+  }
+
+  function matchesDayFilter(place, filterDay) {
+    if (filterDay === "all") return true;
+    return Array.isArray(place.days) && place.days.includes(Number(filterDay));
+  }
+
+  function getFilteredPlaces() {
+    return DATA.places.filter(
+      (p) => matchesDayFilter(p, state.selectedDay) && matchesCategoryFilter(p, state.selectedCategory)
+    );
+  }
+
+  function getPairedHotel(place) {
+    if (place.hotelId && placeById.has(place.hotelId)) {
+      return placeById.get(place.hotelId);
+    }
+    // fallback: find nearest hotel
+    let nearest = null;
+    let minDist = Infinity;
+    DATA.places.forEach((p) => {
+      if (p.category === "hotel") {
+        const d = calcDistanceMeters(place.lat, place.lng, p.lat, p.lng);
+        if (d < minDist) {
+          minDist = d;
+          nearest = p;
+        }
+      }
+    });
+    return nearest;
+  }
+
+  // ==================== Marker & Popup Creation ====================
+  function createPlaceIcon(place) {
+    const meta = getCategoryMeta(place.category);
+    let shortTag = "";
+    if (place.category === "hotel") {
+      shortTag = `D${place.primaryDay} 飯店`;
+    } else if (place.category === "spot" && place.seq) {
+      shortTag = place.seq.replace("Day ", "D");
+    } else if (place.category === "airport") {
+      shortTag = place.code;
+    } else if (place.category === "cvs" || place.category === "supermarket") {
+      shortTag = place.brand || meta.label;
+    }
+
+    const labelHtml = shortTag ? `<span class="pin-label-tag">${escapeHtml(shortTag)}</span>` : "";
+
+    return L.divIcon({
+      className: "custom-pin-wrapper",
+      html: `
+        <div style="position:relative;display:flex;justify-content:center;">
+          ${labelHtml}
+          <div class="map-pin ${place.category}">
+            <span class="map-pin-inner">${meta.icon}</span>
+          </div>
+        </div>
+      `,
+      iconSize: [38, 44],
+      iconAnchor: [19, 38],
+      popupAnchor: [0, -38]
+    });
+  }
+
+  function buildPopupHtml(place) {
+    const meta = getCategoryMeta(place.category);
+    const dayBadge = `Day ${place.days.join(" / Day ")}`;
+
+    if (place.category === "spot") {
+      return `
+        <div>
+          <span class="badge ${meta.badgeClass}">${meta.icon} ${escapeHtml(place.seq || meta.label)}</span>
+          <span class="badge badge-day">${escapeHtml(place.tag || dayBadge)}</span>
+          <div class="popup-title">${escapeHtml(place.name)}</div>
+          <div style="font-size:11.5px;color:#64748b;">📍 ${escapeHtml(place.region || "")}</div>
+          <div id="popup-weather-slot">${buildPopupWeatherHtml(place)}</div>
+          <div class="popup-section">
+            <strong>📖 景點介紹：</strong><br/>
+            ${escapeHtml(place.intro)}
+          </div>
+          <a class="popup-nav-link" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+            🗺️ 開啟 Google Maps 查看位置
+          </a>
+        </div>
+      `;
+    }
+
+    if (place.category === "hotel") {
+      const tagsHtml = (place.facilityTags || [])
+        .map((t) => `<span class="popup-fac-tag">${escapeHtml(t)}</span>`)
+        .join("");
+      return `
+        <div>
+          <span class="badge ${meta.badgeClass}">${meta.icon} Day ${place.primaryDay} 住宿飯店</span>
+          ${place.isOnsen ? `<span class="badge badge-onsen">♨️ 溫泉飯店</span>` : ""}
+          <div class="popup-title">${escapeHtml(place.name)}</div>
+          <div style="font-size:12px;color:#475569;font-weight:600;">${escapeHtml(place.zhName || "")}</div>
+          <div id="popup-weather-slot">${buildPopupWeatherHtml(place)}</div>
+          <div class="popup-section">
+            <strong>🛎️ 飯店主要設施：</strong>
+            <div class="popup-facilities-tags">${tagsHtml}</div>
+          </div>
+          <div style="font-size:11.5px;color:#92400e;margin-top:6px;">
+            🛒 ${escapeHtml(place.shoppingTip || "")}
+          </div>
+          <a class="popup-nav-link" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+            🗺️ Google Maps 導航至飯店
+          </a>
+        </div>
+      `;
+    }
+
+    if (place.category === "cvs" || place.category === "supermarket") {
+      const hotel = getPairedHotel(place);
+      const walkSummary = getHotelToStoreRouteDisplay(place, hotel);
+      const userSummary = getUserToStoreRouteDisplay(place);
+
+      return `
+        <div>
+          <span class="badge ${meta.badgeClass}">${meta.icon} ${escapeHtml(place.brand || meta.label)}</span>
+          <span class="badge badge-day">Day ${place.primaryDay} 周邊</span>
+          <div class="popup-title">${escapeHtml(place.name)}</div>
+          <div style="font-size:11.5px;color:#15803d;font-weight:600;">🕒 ${escapeHtml(place.hours || "")}</div>
+          <div class="popup-section">
+            <div class="popup-dist-item">
+              <span>🏨 飯店步行路線<br/><small style="color:#64748b;">${escapeHtml(hotel ? hotel.zhName || hotel.name : "")}</small></span>
+              <strong id="popup-live-hotel-route" style="text-align:right;color:#1d4ed8;">
+                ${escapeHtml(walkSummary.walkTimeText)}<br/>
+                <span style="font-size:11px;color:#475569;">${escapeHtml(walkSummary.routeDistText)}</span>
+              </strong>
+            </div>
+            <hr style="border:none;border-top:1px dashed #cbd5e1;margin:5px 0;"/>
+            <div class="popup-dist-item">
+              <span>📍 目前位置前往</span>
+              <strong id="popup-live-user-dist" style="text-align:right;">${userSummary.popupHtml}</strong>
+            </div>
+          </div>
+          <a class="popup-nav-link" href="${getGoogleMapsUrl(place, "walking")}" target="_blank" rel="noopener">
+            🚶 Google Maps 步行路線導航
+          </a>
+        </div>
+      `;
+    }
+
+    // Airport
+    return `
+      <div>
+        <span class="badge ${meta.badgeClass}">${meta.icon} 機場 (${escapeHtml(place.code)})</span>
+        <div class="popup-title">${escapeHtml(place.name)}</div>
+        <div style="font-size:11.5px;color:#4338ca;font-weight:600;">${escapeHtml(place.flightNote || "")}</div>
+        <div class="popup-section">${escapeHtml(place.intro || "")}</div>
+        <a class="popup-nav-link" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+          🗺️ 開啟 Google Maps
+        </a>
+      </div>
+    `;
+  }
+
+  function initMarkers() {
+    DATA.places.forEach((place) => {
+      const marker = L.marker([place.lat, place.lng], {
+        icon: createPlaceIcon(place),
+        title: place.name
+      });
+
+      marker.bindPopup(() => buildPopupHtml(place), {
+        maxWidth: 310,
+        autoPanPadding: [30, 30]
+      });
+
+      marker.on("click", () => {
+        selectPlace(place.id, { fly: false, fromMarker: true });
+      });
+
+      markerByPlaceId.set(place.id, marker);
+    });
+  }
+
+  function refreshMapMarkers() {
+    markersLayer.clearLayers();
+    routeLineLayer.clearLayers();
+
+    const visiblePlaces = state.syncMapFilter ? getFilteredPlaces() : DATA.places;
+    visiblePlaces.forEach((p) => {
+      const m = markerByPlaceId.get(p.id);
+      if (m) markersLayer.addLayer(m);
+    });
+
+    // Always keep selected place marker visible if one is active
+    if (state.selectedPlaceId && markerByPlaceId.has(state.selectedPlaceId)) {
+      const selMarker = markerByPlaceId.get(state.selectedPlaceId);
+      if (!markersLayer.hasLayer(selMarker)) {
+        markersLayer.addLayer(selMarker);
+      }
+    }
+
+    // Draw subtle day route polyline when a specific day is selected
+    if (state.selectedDay !== "all") {
+      const dayNum = Number(state.selectedDay);
+      const routePoints = [];
+
+      // Previous night hotel if Day 2..8
+      if (dayNum > 1) {
+        const prevHotel = DATA.places.find((p) => p.category === "hotel" && p.primaryDay === dayNum - 1);
+        if (prevHotel && prevHotel.lat > 30) routePoints.push([prevHotel.lat, prevHotel.lng]);
+      } else {
+        const nrt = placeById.get("airport-nrt");
+        if (nrt) routePoints.push([nrt.lat, nrt.lng]);
+      }
+
+      // Day's spots in order
+      DATA.places
+        .filter((p) => p.category === "spot" && p.primaryDay === dayNum && p.lat > 30)
+        .forEach((s) => routePoints.push([s.lat, s.lng]));
+
+      // Tonight's hotel (or NRT airport on Day 8)
+      const tonightHotel = DATA.places.find((p) => p.category === "hotel" && p.primaryDay === dayNum);
+      if (tonightHotel) {
+        routePoints.push([tonightHotel.lat, tonightHotel.lng]);
+      } else if (dayNum === 8) {
+        const nrt = placeById.get("airport-nrt");
+        if (nrt) routePoints.push([nrt.lat, nrt.lng]);
+      }
+
+      if (routePoints.length >= 2) {
+        L.polyline(routePoints, {
+          color: "#2563eb",
+          weight: 3,
+          opacity: 0.55,
+          dashArray: "7, 7"
+        }).addTo(routeLineLayer);
+      }
+    }
+  }
+
+  function fitVisibleJapanBounds() {
+    state.mapFlyToken++;
+    const candidates = (state.syncMapFilter ? getFilteredPlaces() : DATA.places).filter(
+      (p) => p.lat > 30 // 聚焦日本關東範圍，避免連同台灣桃園機場縮太小
+    );
+    const list = candidates.length > 0 ? candidates : DATA.places.filter((p) => p.lat > 30);
+    if (list.length === 0) return;
+
+    if (list.length === 1) {
+      map.flyTo([list[0].lat, list[0].lng], 15, { duration: 0.8 });
+      return;
+    }
+
+    const bounds = L.latLngBounds(list.map((p) => [p.lat, p.lng]));
+    map.flyToBounds(bounds, { padding: [42, 42], maxZoom: 15, duration: 0.85 });
+  }
+
+  // ==================== Pedestrian Map Walking Route Engine (No Straight Lines) ====================
+  function isValidRouteCoordPair(pt) {
+    return (
+      Array.isArray(pt) &&
+      pt.length >= 2 &&
+      typeof pt[0] === "number" &&
+      typeof pt[1] === "number" &&
+      Number.isFinite(pt[0]) &&
+      Number.isFinite(pt[1]) &&
+      pt[0] >= -90 &&
+      pt[0] <= 90 &&
+      pt[1] >= -180 &&
+      pt[1] <= 180
+    );
+  }
+
+  function isValidCachedRouteEntry(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    if (
+      typeof entry.distanceMeters !== "number" ||
+      !Number.isFinite(entry.distanceMeters) ||
+      entry.distanceMeters < 0 ||
+      entry.distanceMeters > 200000
+    ) {
+      return false;
+    }
+    if (
+      typeof entry.durationSeconds !== "number" ||
+      !Number.isFinite(entry.durationSeconds) ||
+      entry.durationSeconds < 0 ||
+      entry.durationSeconds > 86400
+    ) {
+      return false;
+    }
+    if (entry.isIndoor === true) {
+      return Array.isArray(entry.coords) ? entry.coords.every(isValidRouteCoordPair) : true;
+    }
+    return (
+      Array.isArray(entry.coords) &&
+      entry.coords.length >= 2 &&
+      entry.coords.every(isValidRouteCoordPair)
+    );
+  }
+
+  function loadCachedWalkRoutes() {
+    try {
+      const raw = localStorage.getItem(WALK_ROUTE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return;
+
+      let sourceMap = parsed;
+      if (parsed.version === 2 && parsed.routes && typeof parsed.routes === "object") {
+        if (
+          typeof parsed.savedAt === "number" &&
+          Date.now() - parsed.savedAt > HOTEL_ROUTE_CACHE_TTL_MS
+        ) {
+          localStorage.removeItem(WALK_ROUTE_STORAGE_KEY);
+          return;
+        }
+        sourceMap = parsed.routes;
+      }
+
+      const validRoutes = {};
+      Object.keys(sourceMap).forEach((k) => {
+        if (isValidCachedRouteEntry(sourceMap[k])) {
+          validRoutes[k] = sourceMap[k];
+        }
+      });
+      state.hotelStoreRoutes = validRoutes;
+    } catch (_) {
+      // ignore localStorage read errors
+    }
+  }
+
+  function saveCachedWalkRoutes() {
+    try {
+      localStorage.setItem(
+        WALK_ROUTE_STORAGE_KEY,
+        JSON.stringify({
+          version: 2,
+          savedAt: Date.now(),
+          routes: state.hotelStoreRoutes
+        })
+      );
+    } catch (_) {
+      // ignore quota / private mode errors
+    }
+  }
+
+  function decodeValhallaPolyline6(str) {
+    let index = 0;
+    let lat = 0;
+    let lng = 0;
+    const coordinates = [];
+    const factor = 1e6;
+
+    while (index < str.length) {
+      let b;
+      let shift = 0;
+      let result = 0;
+      do {
+        b = str.charCodeAt(index++) - 63;
+        result |= (b & 0x1f) << shift;
+        shift += 5;
+      } while (b >= 0x20);
+      const dlat = result & 1 ? ~(result >> 1) : result >> 1;
+      lat += dlat;
+
+      shift = 0;
+      result = 0;
+      do {
+        b = str.charCodeAt(index++) - 63;
+        result |= (b & 0x1f) << shift;
+        shift += 5;
+      } while (b >= 0x20);
+      const dlng = result & 1 ? ~(result >> 1) : result >> 1;
+      lng += dlng;
+
+      coordinates.push([lat / factor, lng / factor]);
+    }
+    return coordinates;
+  }
+
+  async function fetchPedestrianMapRoute(fromLat, fromLng, toLat, toLng) {
+    const surfaceCheckMeters = calcDistanceMeters(fromLat, fromLng, toLat, toLng);
+    if (surfaceCheckMeters < 18) {
+      return {
+        isIndoor: true,
+        distanceMeters: Math.max(5, Math.round(surfaceCheckMeters)),
+        durationSeconds: 45,
+        coords: []
+      };
+    }
+
+    // 1. 優先使用 OpenStreetMap 官方社群行人專用路徑引擎 (OSRM routed-foot)
+    try {
+      const osrmUrl =
+        `https://routing.openstreetmap.de/routed-foot/route/v1/foot/` +
+        `${fromLng.toFixed(6)},${fromLat.toFixed(6)};${toLng.toFixed(6)},${toLat.toFixed(6)}` +
+        `?overview=full&geometries=geojson&steps=false`;
+      const resp = await fetchWithTimeout(osrmUrl, {}, 6500);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.code === "Ok" && Array.isArray(data.routes) && data.routes[0]) {
+          const r = data.routes[0];
+          const coords =
+            r.geometry && Array.isArray(r.geometry.coordinates)
+              ? r.geometry.coordinates.map((pt) => [pt[1], pt[0]])
+              : [];
+          if (coords.length >= 2) {
+            return {
+              isIndoor: false,
+              distanceMeters: Math.round(r.distance),
+              durationSeconds: Math.round(r.duration),
+              coords
+            };
+          }
+        }
+      }
+    } catch (_) {
+      // fallback to Valhalla pedestrian router
+    }
+
+    // 2. 備援：Valhalla OpenStreetMap 行人坡度路徑引擎 (costing: pedestrian)
+    try {
+      const payload = {
+        locations: [
+          { lat: fromLat, lon: fromLng },
+          { lat: toLat, lon: toLng }
+        ],
+        costing: "pedestrian",
+        units: "kilometers"
+      };
+      const valhallaUrl = `https://valhalla1.openstreetmap.de/route?json=${encodeURIComponent(
+        JSON.stringify(payload)
+      )}`;
+      const resp = await fetchWithTimeout(valhallaUrl, {}, 7000);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.trip && data.trip.summary && Array.isArray(data.trip.legs) && data.trip.legs[0]) {
+          const coords = decodeValhallaPolyline6(data.trip.legs[0].shape || "");
+          if (coords.length >= 2) {
+            return {
+              isIndoor: false,
+              distanceMeters: Math.round(data.trip.summary.length * 1000),
+              durationSeconds: Math.round(data.trip.summary.time),
+              coords
+            };
+          }
+        }
+      }
+    } catch (_) {
+      // both routing servers unreachable
+    }
+
+    return null;
+  }
+
+  function formatRouteWalkMinutes(durationSeconds, isIndoor) {
+    if (isIndoor) return "步行約 1 分鐘內（館內直達）";
+    if (durationSeconds == null || isNaN(durationSeconds)) return "計算步行時間中...";
+    const mins = Math.max(1, Math.round(durationSeconds / 60));
+    if (mins >= 60) {
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return `步行約 ${h} 小時 ${m} 分鐘`;
+    }
+    return `步行約 ${mins} 分鐘`;
+  }
+
+  function formatMapRouteDistance(meters, isIndoor) {
+    if (isIndoor) return `館內 1F 直通（約 ${meters} 公尺）`;
+    if (meters == null || isNaN(meters)) return "規劃地圖路徑中...";
+    if (meters < 1000) return `地圖路徑 約 ${Math.round(meters)} 公尺`;
+    return `地圖路徑 約 ${(meters / 1000).toFixed(2)} 公里`;
+  }
+
+  function isUnwalkableMountainStore(place) {
+    return /不建議步行|無法步行|需開車/.test(String(place.walkBadge || "") + String(place.note || ""));
+  }
+
+  function getHotelToStoreRouteKey(hotel, store) {
+    return `${hotel.id}__${store.id}`;
+  }
+
+  // 僅當使用者實際移動超過 50 公尺時才更新步行路線起點錨點，避免原地 GPS 微幅漂移每 60 秒重複請求 API
+  function resolveUserRouteAnchor(userLoc) {
+    if (!userLoc) return null;
+    if (
+      !state.userRouteAnchor ||
+      calcDistanceMeters(
+        userLoc.lat,
+        userLoc.lng,
+        state.userRouteAnchor.lat,
+        state.userRouteAnchor.lng
+      ) >= USER_ROUTE_RECALC_MOVE_METERS
+    ) {
+      state.userRouteAnchor = {
+        lat: userLoc.lat,
+        lng: userLoc.lng
+      };
+    }
+    return state.userRouteAnchor;
+  }
+
+  function getUserToStoreRouteKey(userLoc, store) {
+    const anchor = resolveUserRouteAnchor(userLoc) || userLoc;
+    return `${anchor.lat.toFixed(4)},${anchor.lng.toFixed(4)}__${store.id}`;
+  }
+
+  function getValidCachedUserRoute(uKey) {
+    const entry = state.userStoreRoutes[uKey];
+    if (!entry) return null;
+    if (
+      !isValidCachedRouteEntry(entry) ||
+      (entry.cachedAt && Date.now() - entry.cachedAt > USER_ROUTE_CACHE_TTL_MS)
+    ) {
+      delete state.userStoreRoutes[uKey];
+      return null;
+    }
+    return entry;
+  }
+
+  const pendingHotelRouteKeys = new Set();
+  const failedHotelRouteMeta = new Map(); // key -> { failedAt, attempts, waitMs, coolingDown, timerId }
+  const pendingUserRouteKeys = new Set();
+  const failedUserRouteMeta = new Map();  // key -> { failedAt, attempts, waitMs, coolingDown, timerId }
+  const userRouteQueue = [];
+
+  function getRouteBackoffMs(attempts) {
+    const idx = Math.min(Math.max(0, (attempts || 1) - 1), ROUTE_RETRY_BACKOFF_MS.length - 1);
+    return ROUTE_RETRY_BACKOFF_MS[idx];
+  }
+
+  function isRouteFailureCoolingDown(metaMap, key) {
+    const meta = metaMap.get(key);
+    if (!meta || !meta.coolingDown) return false;
+    const waitMs = meta.waitMs || getRouteBackoffMs(meta.attempts);
+    if (Date.now() - meta.failedAt < waitMs) {
+      return true;
+    }
+    if (meta.timerId) {
+      clearTimeout(meta.timerId);
+      meta.timerId = null;
+    }
+    // 冷卻期結束：僅解除 coolingDown 並保留 attempts 計數，使連續失敗時退避間隔正確依 30s -> 60s -> 120s 遞增
+    meta.coolingDown = false;
+    return false;
+  }
+
+  function clearSingleRouteFailure(metaMap, key) {
+    const meta = metaMap.get(key);
+    if (meta && meta.timerId) clearTimeout(meta.timerId);
+    metaMap.delete(key);
+  }
+
+  function clearAllRouteFailures(metaMap) {
+    metaMap.forEach((meta) => {
+      if (meta && meta.timerId) clearTimeout(meta.timerId);
+    });
+    metaMap.clear();
+  }
+
+  function recordRouteFailureWithAutoRetry(metaMap, key, onAutoRetry) {
+    const prev = metaMap.get(key);
+    if (prev && prev.timerId) clearTimeout(prev.timerId);
+    const attempts = (prev && typeof prev.attempts === "number" ? prev.attempts : 0) + 1;
+    const waitMs = getRouteBackoffMs(attempts);
+    const entry = {
+      failedAt: Date.now(),
+      attempts,
+      waitMs,
+      coolingDown: true,
+      timerId: null
+    };
+    entry.timerId = setTimeout(() => {
+      const current = metaMap.get(key);
+      if (current === entry) {
+        current.coolingDown = false;
+        current.timerId = null;
+      }
+      if (typeof onAutoRetry === "function") {
+        onAutoRetry();
+      }
+    }, waitMs);
+    metaMap.set(key, entry);
+  }
+
+  function isStoreCurrentlyRelevantInUI(storeId) {
+    if (state.selectedPlaceId === storeId) return true;
+    return Boolean(
+      document.querySelector(`[data-store-hotel-tag="${storeId}"], [data-live-store-id="${storeId}"], [data-hotel-near-store="${storeId}"]`)
+    );
+  }
+
+  function getHotelToStoreRouteDisplay(store, hotel) {
+    if (!hotel) {
+      return {
+        ready: false,
+        walkTimeText: "無對應飯店",
+        routeDistText: "--",
+        isWarn: false,
+        route: null
+      };
+    }
+    const key = getHotelToStoreRouteKey(hotel, store);
+    const route = state.hotelStoreRoutes[key] || null;
+    const isWarn = isUnwalkableMountainStore(store);
+
+    if (!route) {
+      if (isRouteFailureCoolingDown(failedHotelRouteMeta, key)) {
+        const meta = failedHotelRouteMeta.get(key);
+        const retrySec = meta ? Math.max(5, Math.ceil((meta.waitMs - (Date.now() - meta.failedAt)) / 1000)) : 30;
+        const straightMeters = calcDistanceMeters(hotel.lat, hotel.lng, store.lat, store.lng);
+        return {
+          ready: true,
+          isFallback: true,
+          walkTimeText: store.walkBadge
+            ? `🚶 ${store.walkBadge}`
+            : `📏 ${formatWalkEstimate(straightMeters)}`,
+          routeDistText: `直線參考 ${formatDistance(straightMeters)}（路徑忙碌，約 ${retrySec}s 後自動重試）`,
+          isWarn,
+          route: null
+        };
+      }
+      return {
+        ready: false,
+        walkTimeText: "🚶 規劃地圖路線中...",
+        routeDistText: "依道路計算中...",
+        isWarn,
+        route: null
+      };
+    }
+
+    return {
+      ready: true,
+      walkTimeText: `🚶 ${formatRouteWalkMinutes(route.durationSeconds, route.isIndoor)}`,
+      routeDistText: formatMapRouteDistance(route.distanceMeters, route.isIndoor),
+      isWarn,
+      route
+    };
+  }
+
+  function getUserToStoreRouteDisplay(store) {
+    if (!state.userLocation) {
+      return {
+        isFallback: false,
+        valueText: "尚未取得定位",
+        subHtml: "請點擊上方「定位中」或「📍 定位我的位置」計算距離",
+        miniTagText: "📍 距目前 待定位",
+        popupHtml: `<span style="color:#d97706;">尚未取得定位</span>`
+      };
+    }
+
+    const roughMeters = calcDistanceMeters(
+      store.lat,
+      store.lng,
+      state.userLocation.lat,
+      state.userLocation.lng
+    );
+
+    // 僅於目前位置 2.5 公里步行可達範圍內才排入行人路由佇列，避免遠距或跨區產生過多無效 API 請求
+    if (roughMeters > USER_WALK_ROUTE_MAX_METERS) {
+      const farText = formatDistance(roughMeters);
+      const farNote =
+        roughMeters > 50000
+          ? "目前位於跨區／海外（進入當地 2.5km 步行範圍內將自動依道路規劃步行時間）"
+          : `${escapeHtml(formatWalkEstimate(roughMeters))}（進入 2.5km 步行範圍內將自動規劃街道步行路線）`;
+      return {
+        isFallback: false,
+        valueText: farText,
+        subHtml: `${farNote}<br/>⏱️ ${formatTimeHHMMSS(
+          state.userLocation.updatedAt
+        )} 更新（每60秒自動更新）`,
+        miniTagText: `📍 距目前 ${farText}`,
+        popupHtml: `${escapeHtml(farText)}<br/><span style="font-size:10.5px;color:#64748b;">(${
+          roughMeters > 50000 ? "跨區遠距" : escapeHtml(formatWalkEstimate(roughMeters))
+        }｜${formatTimeHHMMSS(state.userLocation.updatedAt)} 更新)</span>`
+      };
+    }
+
+    const uKey = getUserToStoreRouteKey(state.userLocation, store);
+    const uRoute = getValidCachedUserRoute(uKey);
+    if (!uRoute) {
+      const roughText = formatDistance(roughMeters);
+      const roughWalk = formatWalkEstimate(roughMeters);
+
+      if (isRouteFailureCoolingDown(failedUserRouteMeta, uKey)) {
+        const meta = failedUserRouteMeta.get(uKey);
+        const retrySec = meta ? Math.max(5, Math.ceil((meta.waitMs - (Date.now() - meta.failedAt)) / 1000)) : 30;
+        return {
+          isFallback: true,
+          valueText: roughText,
+          subHtml: `${escapeHtml(roughWalk)}（路徑忙碌，先顯示直線參考，約 ${retrySec}s 後自動重試）<br/>⏱️ ${formatTimeHHMMSS(
+            state.userLocation.updatedAt
+          )} 更新`,
+          miniTagText: `📍 距目前 ${roughText}`,
+          popupHtml: `${escapeHtml(roughText)}<br/><span style="font-size:10.5px;color:#64748b;">(${escapeHtml(
+            roughWalk
+          )}｜${formatTimeHHMMSS(state.userLocation.updatedAt)} 更新)</span>`
+        };
+      }
+
+      // 不在渲染函式內直接併發打 API，改交由節流優先佇列（每秒最多 1 筆），等待期間先顯示直線預估避免空白
+      if (state.selectedPlaceId === store.id || userRouteQueue.length < USER_ROUTE_NEARBY_BATCH_LIMIT) {
+        enqueueUserStoreRoute(store.id, state.selectedPlaceId === store.id);
+      }
+      const isActivelyFetching = pendingUserRouteKeys.has(uKey) || state.selectedPlaceId === store.id;
+      return {
+        isFallback: false,
+        valueText: isActivelyFetching ? "規劃步行路線中..." : roughText,
+        subHtml: `正在依地圖道路規劃步行路線（${escapeHtml(roughWalk)}）...`,
+        miniTagText: isActivelyFetching ? "📍 規劃步行路線中..." : `📍 距目前 ${roughText}`,
+        popupHtml: `<span style="color:#0284c7;">規劃地圖步行路徑中（${escapeHtml(roughText)}）...</span>`
+      };
+    }
+
+    const wTime = formatRouteWalkMinutes(uRoute.durationSeconds, uRoute.isIndoor);
+    const rDist = formatMapRouteDistance(uRoute.distanceMeters, uRoute.isIndoor);
+    return {
+      isFallback: false,
+      valueText: `🚶 ${wTime}`,
+      subHtml: `<strong>${escapeHtml(rDist)}</strong><br/>⏱️ ${formatTimeHHMMSS(
+        state.userLocation.updatedAt
+      )} 更新（位移滿50m自動重算）`,
+      miniTagText: `📍 目前${wTime} (${rDist.replace("地圖路徑 ", "")})`,
+      popupHtml: `🚶 ${escapeHtml(wTime)}<br/><span style="font-size:10.5px;color:#64748b;">(${escapeHtml(
+        rDist
+      )}｜${formatTimeHHMMSS(state.userLocation.updatedAt)} 更新)</span>`
+    };
+  }
+
+  async function ensureHotelToStoreRoute(store, forceRetry = false) {
+    const hotel = getPairedHotel(store);
+    if (!hotel) return null;
+    const key = getHotelToStoreRouteKey(hotel, store);
+    if (!forceRetry && state.hotelStoreRoutes[key]) {
+      return state.hotelStoreRoutes[key];
+    }
+    if (!forceRetry && isRouteFailureCoolingDown(failedHotelRouteMeta, key)) {
+      return null;
+    }
+    if (pendingHotelRouteKeys.has(key)) {
+      return null;
+    }
+
+    pendingHotelRouteKeys.add(key);
+    if (forceRetry) {
+      clearSingleRouteFailure(failedHotelRouteMeta, key);
+      refreshStoreRoutesUIInDOM(store.id);
+    }
+    try {
+      const route = await fetchPedestrianMapRoute(hotel.lat, hotel.lng, store.lat, store.lng);
+      if (route) {
+        clearSingleRouteFailure(failedHotelRouteMeta, key);
+        state.hotelStoreRoutes[key] = route;
+        saveCachedWalkRoutes();
+      } else {
+        recordRouteFailureWithAutoRetry(failedHotelRouteMeta, key, () => {
+          if (isStoreCurrentlyRelevantInUI(store.id)) {
+            ensureHotelToStoreRoute(store, false);
+          }
+        });
+      }
+      refreshStoreRoutesUIInDOM(store.id);
+      return route;
+    } finally {
+      pendingHotelRouteKeys.delete(key);
+    }
+  }
+
+  async function ensureUserToStoreRoute(store, forceRetry = false) {
+    if (!state.userLocation) return null;
+    const roughMeters = calcDistanceMeters(
+      store.lat,
+      store.lng,
+      state.userLocation.lat,
+      state.userLocation.lng
+    );
+    if (roughMeters > USER_WALK_ROUTE_MAX_METERS) return null;
+
+    const anchor = resolveUserRouteAnchor(state.userLocation) || state.userLocation;
+    const key = getUserToStoreRouteKey(state.userLocation, store);
+    const cached = getValidCachedUserRoute(key);
+    if (!forceRetry && cached) return cached;
+    if (!forceRetry && isRouteFailureCoolingDown(failedUserRouteMeta, key)) return null;
+    if (pendingUserRouteKeys.has(key)) return null;
+
+    pendingUserRouteKeys.add(key);
+    if (forceRetry) {
+      clearSingleRouteFailure(failedUserRouteMeta, key);
+      refreshStoreRoutesUIInDOM(store.id);
+    }
+    try {
+      const route = await fetchPedestrianMapRoute(
+        anchor.lat,
+        anchor.lng,
+        store.lat,
+        store.lng
+      );
+      if (route) {
+        clearSingleRouteFailure(failedUserRouteMeta, key);
+        const existingKeys = Object.keys(state.userStoreRoutes);
+        if (existingKeys.length >= USER_ROUTE_CACHE_MAX_ENTRIES) {
+          delete state.userStoreRoutes[existingKeys[0]];
+        }
+        state.userStoreRoutes[key] = {
+          ...route,
+          cachedAt: Date.now()
+        };
+      } else {
+        recordRouteFailureWithAutoRetry(failedUserRouteMeta, key, () => {
+          if (state.userLocation && isStoreCurrentlyRelevantInUI(store.id)) {
+            enqueueUserStoreRoute(store.id, state.selectedPlaceId === store.id);
+          }
+        });
+      }
+      refreshStoreRoutesUIInDOM(store.id);
+      return route;
+    } finally {
+      pendingUserRouteKeys.delete(key);
+    }
+  }
+
+  // 單一節流佇列處理「目前位置 ➔ 鄰近超商」步行路線：優先計算已點選超商與最近門市，每次間隔 900ms 避免觸發 429 限流
+  function enqueueUserStoreRoute(storeId, highPriority = false) {
+    if (!storeId || !state.userLocation) return;
+    const existingIdx = userRouteQueue.indexOf(storeId);
+    if (existingIdx !== -1) {
+      if (highPriority && existingIdx > 0) {
+        userRouteQueue.splice(existingIdx, 1);
+        userRouteQueue.unshift(storeId);
+      }
+    } else if (highPriority) {
+      userRouteQueue.unshift(storeId);
+    } else {
+      userRouteQueue.push(storeId);
+    }
+    drainUserRouteQueue();
+  }
+
+  async function drainUserRouteQueue() {
+    if (state.userRouteQueueRunning) return;
+    state.userRouteQueueRunning = true;
+    try {
+      while (userRouteQueue.length > 0 && state.userLocation) {
+        const nextId = userRouteQueue.shift();
+        const store = placeById.get(nextId);
+        if (!store) continue;
+        const dMeters = calcDistanceMeters(
+          store.lat,
+          store.lng,
+          state.userLocation.lat,
+          state.userLocation.lng
+        );
+        if (dMeters > USER_WALK_ROUTE_MAX_METERS) continue;
+        const uKey = getUserToStoreRouteKey(state.userLocation, store);
+        if (getValidCachedUserRoute(uKey) || isRouteFailureCoolingDown(failedUserRouteMeta, uKey)) {
+          continue;
+        }
+        await ensureUserToStoreRoute(store, false);
+        if (userRouteQueue.length > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+        }
+      }
+    } finally {
+      state.userRouteQueueRunning = false;
+    }
+  }
+
+  function scheduleNearbyVisibleUserStoreRoutes() {
+    if (!state.userLocation) return;
+    resolveUserRouteAnchor(state.userLocation);
+
+    const nearbyVisible = getFilteredPlaces()
+      .filter((p) => p.category === "cvs" || p.category === "supermarket")
+      .map((p) => ({
+        store: p,
+        dist: calcDistanceMeters(p.lat, p.lng, state.userLocation.lat, state.userLocation.lng)
+      }))
+      .filter((item) => item.dist <= USER_WALK_ROUTE_MAX_METERS)
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, USER_ROUTE_NEARBY_BATCH_LIMIT);
+
+    // 清空舊排序，改依「目前選取優先 ➔ 距離由近到遠」重新排入佇列
+    userRouteQueue.length = 0;
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && (sel.category === "cvs" || sel.category === "supermarket")) {
+        enqueueUserStoreRoute(sel.id, true);
+      }
+    }
+    nearbyVisible.forEach(({ store }) => {
+      enqueueUserStoreRoute(store.id, false);
+    });
+  }
+
+  function refreshStoreRoutesUIInDOM(updatedStoreId) {
+    // 1. 更新清單內該超商／超市的步行時間與路徑距離標籤
+    const store = placeById.get(updatedStoreId);
+    if (store) {
+      const hotel = getPairedHotel(store);
+      const hDisp = getHotelToStoreRouteDisplay(store, hotel);
+      const uDisp = getUserToStoreRouteDisplay(store);
+
+      document.querySelectorAll(`[data-store-hotel-tag="${store.id}"]`).forEach((el) => {
+        el.textContent = `🏨 飯店${hDisp.walkTimeText.replace("🚶 ", "")}｜${hDisp.routeDistText.replace("地圖路徑 ", "")}`;
+      });
+      document.querySelectorAll(`[data-live-store-id="${store.id}"]`).forEach((el) => {
+        el.textContent = uDisp.miniTagText;
+      });
+      document.querySelectorAll(`[data-hotel-near-store="${store.id}"]`).forEach((el) => {
+        el.textContent = `${hDisp.walkTimeText.replace("🚶 ", "")}（${hDisp.routeDistText.replace("地圖路徑 ", "")}）➔`;
+      });
+    }
+
+    // 2. 若目前正點選該超商／超市，即時更新詳細資訊卡、地圖彈窗與地圖上的真實街道折線
+    if (state.selectedPlaceId === updatedStoreId && store) {
+      const hotel = getPairedHotel(store);
+      const hDisp = getHotelToStoreRouteDisplay(store, hotel);
+      const uDisp = getUserToStoreRouteDisplay(store);
+
+      const hTimeEl = document.getElementById("detail-hotel-walk-time");
+      const hDistEl = document.getElementById("detail-hotel-route-dist");
+      if (hTimeEl) hTimeEl.textContent = hDisp.walkTimeText;
+      if (hDistEl) hDistEl.textContent = hDisp.routeDistText;
+
+      const uValEl = document.getElementById("detail-live-user-val");
+      const uSubEl = document.getElementById("detail-live-user-sub");
+      if (uValEl && uSubEl) {
+        uValEl.textContent = uDisp.valueText;
+        uSubEl.innerHTML = uDisp.subHtml;
+      }
+
+      const popupHotelEl = document.getElementById("popup-live-hotel-route");
+      if (popupHotelEl) {
+        popupHotelEl.innerHTML = `${escapeHtml(hDisp.walkTimeText)}<br/><span style="font-size:11px;color:#475569;">${escapeHtml(
+          hDisp.routeDistText
+        )}</span>`;
+      }
+      const popupUserEl = document.getElementById("popup-live-user-dist");
+      if (popupUserEl) {
+        popupUserEl.innerHTML = uDisp.popupHtml;
+      }
+
+      const shouldShowRetryBtn = Boolean(hDisp.isFallback || uDisp.isFallback);
+      const hasRetryBtn = Boolean(document.getElementById("retryWalkRouteBtn"));
+      if (shouldShowRetryBtn !== hasRetryBtn) {
+        renderDetailCard(store);
+      }
+
+      renderActualWalkingPolylines(store);
+    }
+  }
+
+  // 在地圖上繪製真實街道步行路線折線（絕不使用兩點直線！）
+  function renderActualWalkingPolylines(place) {
+    distanceLineLayer.clearLayers();
+    if (!place || (place.category !== "cvs" && place.category !== "supermarket")) {
+      return;
+    }
+
+    const hotel = getPairedHotel(place);
+    if (hotel) {
+      // 確保對應飯店標記同時顯示於地圖上方便對照起終點
+      const hotelMarker = markerByPlaceId.get(hotel.id);
+      if (hotelMarker && !markersLayer.hasLayer(hotelMarker)) {
+        markersLayer.addLayer(hotelMarker);
+      }
+
+      const key = getHotelToStoreRouteKey(hotel, place);
+      const hRoute = state.hotelStoreRoutes[key];
+      if (hRoute && Array.isArray(hRoute.coords) && hRoute.coords.length >= 2) {
+        // 白色外框底線 + 寶藍色街道步行虛線
+        L.polyline(hRoute.coords, {
+          color: "#ffffff",
+          weight: 8,
+          opacity: 0.92,
+          lineCap: "round",
+          lineJoin: "round"
+        }).addTo(distanceLineLayer);
+
+        const walkPoly = L.polyline(hRoute.coords, {
+          color: "#1d4ed8",
+          weight: 4.5,
+          opacity: 0.95,
+          dashArray: "8, 8",
+          lineCap: "round",
+          lineJoin: "round"
+        }).addTo(distanceLineLayer);
+
+        const wTime = formatRouteWalkMinutes(hRoute.durationSeconds, hRoute.isIndoor);
+        const rDist = formatMapRouteDistance(hRoute.distanceMeters, hRoute.isIndoor);
+        walkPoly.bindTooltip(`🏨 飯店步行路線：${wTime}（${rDist}）`, { sticky: true });
+      }
+    }
+
+    // 若使用者在當地（2.5km 內）且已取得真實街道步行路徑，繪製天藍色目前位置步行路線（絕不畫直線）
+    if (state.userLocation) {
+      const uKey = getUserToStoreRouteKey(state.userLocation, place);
+      const uRoute = getValidCachedUserRoute(uKey);
+      if (uRoute && Array.isArray(uRoute.coords) && uRoute.coords.length >= 2) {
+        L.polyline(uRoute.coords, {
+          color: "#ffffff",
+          weight: 7,
+          opacity: 0.9,
+          lineCap: "round",
+          lineJoin: "round"
+        }).addTo(distanceLineLayer);
+
+        const userPoly = L.polyline(uRoute.coords, {
+          color: "#0284c7",
+          weight: 4,
+          opacity: 0.95,
+          dashArray: "5, 7",
+          lineCap: "round",
+          lineJoin: "round"
+        }).addTo(distanceLineLayer);
+
+        const uwTime = formatRouteWalkMinutes(uRoute.durationSeconds, uRoute.isIndoor);
+        const urDist = formatMapRouteDistance(uRoute.distanceMeters, uRoute.isIndoor);
+        userPoly.bindTooltip(`📍 目前位置步行路線：${uwTime}（${urDist}）`, { sticky: true });
+      }
+    }
+  }
+
+  function drawStoreDistanceLines(place) {
+    distanceLineLayer.clearLayers();
+    if (!place || (place.category !== "cvs" && place.category !== "supermarket")) {
+      return;
+    }
+
+    // 先繪製目前已快取的真實街道步行折線，若尚未快取則立即向地圖路徑引擎請求後自動補繪
+    renderActualWalkingPolylines(place);
+    ensureHotelToStoreRoute(place);
+    if (state.userLocation) {
+      enqueueUserStoreRoute(place.id, true);
+    }
+  }
+
+  // 背景溫和預先載入各飯店至周邊超商／超市的真實街道步行路線（遵守每秒最多 1 次請求禮儀並寫入 localStorage）
+  async function startGentleStoreRoutesPrefetch() {
+    if (state.routePrefetchRunning) return;
+    state.routePrefetchRunning = true;
+    const stores = DATA.places.filter((p) => p.category === "cvs" || p.category === "supermarket");
+
+    for (let i = 0; i < stores.length; i++) {
+      const store = stores[i];
+      const hotel = getPairedHotel(store);
+      if (!hotel) continue;
+      const key = getHotelToStoreRouteKey(hotel, store);
+      if (state.hotelStoreRoutes[key]) continue;
+
+      await ensureHotelToStoreRoute(store);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    }
+    state.routePrefetchRunning = false;
+  }
+
+  // ==================== UI Rendering ====================
+  function renderDayTabs() {
+    const container = document.getElementById("dayTabs");
+    let html = `
+      <button type="button" class="day-tab ${state.selectedDay === "all" ? "active" : ""}" data-day="all">
+        <span>全部行程</span>
+        <span class="tab-sub">8天總覽</span>
+      </button>
+    `;
+
+    DATA.days.forEach((d) => {
+      const active = Number(state.selectedDay) === d.day ? "active" : "";
+      const isToday = state.todayTripDay === d.day;
+      const todayBadge = isToday ? `<span class="today-pill">今日</span>` : "";
+      html += `
+        <button type="button" class="day-tab ${active}" data-day="${d.day}">
+          <span>Day ${d.day}${todayBadge}</span>
+          <span class="tab-sub">${escapeHtml(d.date)}</span>
+        </button>
+      `;
+    });
+
+    container.innerHTML = html;
+    container.querySelectorAll(".day-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.getAttribute("data-day");
+        state.selectedDay = val === "all" ? "all" : Number(val);
+        const scrollBody = document.getElementById("sidebarScrollBody");
+        if (scrollBody) scrollBody.scrollTop = 0;
+        renderDayTabs();
+        renderDaySummary();
+        renderQuickJumpOptions();
+        renderCategoryCounts();
+        if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
+        renderPlacesList();
+        refreshWeatherUIInDOM();
+        refreshMapMarkers();
+        fitVisibleJapanBounds();
+      });
+    });
+  }
+
+  function getCompactSpotTitle(rawName) {
+    return String(rawName || "")
+      .replace(/（[^）]*）/g, "")
+      .replace(/\([^)]*\)/g, "")
+      .trim();
+  }
+
+  function buildDayBannerWeatherOverviewHtml(dayNum) {
+    const d = dayByNum.get(dayNum);
+    if (!d) return "";
+
+    // 取得當日所有行程景點；若為 Day 1 無觀光景點則顯示當晚成田入住飯店天氣
+    let dayTargets = DATA.places.filter(
+      (p) => p.category === "spot" && p.primaryDay === dayNum
+    );
+    let sectionTitle = `🌤️ 當日景點即時天氣（可左右滑動點選）`;
+
+    if (dayTargets.length === 0) {
+      dayTargets = DATA.places.filter(
+        (p) => p.category === "hotel" && p.primaryDay === dayNum
+      );
+      sectionTitle = `🌤️ 當日住宿地區即時天氣`;
+    }
+
+    if (dayTargets.length === 0) return "";
+
+    const chipsHtml = dayTargets
+      .map((spot) => {
+        const s = resolvePlaceForecastForDay(spot, dayNum, "spot");
+        const prefix = spot.category === "hotel" ? "🏨" : "📍";
+        const shortName = getCompactSpotTitle(spot.name);
+        const hasWeatherRecord = Boolean(state.weatherByPlaceId[spot.id]);
+        if (!s || s.tMin == null || s.tMax == null) {
+          const emptyMsg = hasWeatherRecord ? "預報未提供" : "載入中...";
+          return `
+            <button type="button" class="day-weather-chip" data-banner-jump="${spot.id}">
+              <span class="day-weather-spot-name">${prefix} ${escapeHtml(shortName)}</span>
+              <span class="day-weather-spot-stats" style="color:#64748b;">${emptyMsg}</span>
+            </button>
+          `;
+        }
+          const snowChipHtml =
+            s.snowDepthCm != null && s.snowDepthCm > 0
+              ? `<span style="color:#312e81;">❄️${s.snowDepthCm}cm</span>`
+              : "";
+          const refChipTag = !s.isTripDateForecast
+            ? `<span style="color:#b45309;">(參考${escapeHtml(s.refShortDate)})</span>`
+            : "";
+          return `
+          <button type="button" class="day-weather-chip" data-banner-jump="${spot.id}" title="${escapeHtml(spot.name)}｜點選跳往地圖位置">
+            <span class="day-weather-spot-name">${prefix} ${escapeHtml(shortName)}</span>
+            <span class="day-weather-spot-stats">
+              ${refChipTag}
+              <span>${s.wmo.icon}</span>
+              <span>${s.tMin}°~${s.tMax}°C</span>
+              <span style="color:#0284c7;">💧${escapeHtml(formatPopText(s.pop))}</span>
+              ${snowChipHtml}
+            </span>
+          </button>
+        `;
+      })
+      .join("");
+
+    const timeTag = state.weatherFetchedAt
+      ? `${formatTimeHHMMSS(state.weatherFetchedAt)} 更新`
+      : "更新中";
+
+    return `
+      <div class="day-weather-overview">
+        <div class="day-weather-overview-head">
+          <span>${escapeHtml(sectionTitle)}</span>
+          <span style="display:inline-flex;align-items:center;gap:5px;">
+            <span style="font-size:10px;font-weight:600;color:#64748b;">${timeTag}</span>
+            <button type="button" class="weather-refresh-btn" data-refresh-weather="1">🔄</button>
+          </span>
+        </div>
+        <div class="day-weather-chips">${chipsHtml}</div>
+      </div>
+    `;
+  }
+
+  function bindDaySummaryWeatherActions(weatherSlotEl) {
+    if (!weatherSlotEl) return;
+    weatherSlotEl.querySelectorAll("[data-banner-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-banner-jump");
+        if (pid) selectPlace(pid, { fly: true });
+      });
+    });
+    bindWeatherCardActions(weatherSlotEl, null);
+  }
+
+  function bindDaySummaryToggleAction(bannerEl) {
+    if (!bannerEl) return;
+    const toggleBtn = bannerEl.querySelector("#toggleDaySummaryBtn");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        state.daySummaryCollapsed = !state.daySummaryCollapsed;
+        renderDaySummary();
+      });
+    }
+  }
+
+  function renderDaySummary() {
+    const banner = document.getElementById("daySummaryBanner");
+    if (state.selectedDay === "all") {
+      banner.classList.add("hidden");
+      return;
+    }
+    const d = dayByNum.get(Number(state.selectedDay));
+    if (!d) {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    banner.classList.remove("hidden");
+
+    if (state.daySummaryCollapsed) {
+      banner.innerHTML = `
+        <div class="day-summary-toprow">
+          <div class="day-summary-title">📅 Day ${d.day}｜${escapeHtml(d.date)}：${escapeHtml(d.shortTitle)}</div>
+          <button type="button" class="day-summary-toggle-btn" id="toggleDaySummaryBtn">▼ 餐食＆天氣</button>
+        </div>
+      `;
+      bindDaySummaryToggleAction(banner);
+      return;
+    }
+
+    banner.innerHTML = `
+      <div class="day-summary-toprow">
+        <div class="day-summary-title">📅 Day ${d.day}｜${escapeHtml(d.date)}：${escapeHtml(d.shortTitle)}</div>
+        <button type="button" class="day-summary-toggle-btn" id="toggleDaySummaryBtn">▲ 收合</button>
+      </div>
+      <div class="day-summary-meals">
+        🍱 <strong>早：</strong>${escapeHtml(d.meals.breakfast)} ｜
+        <strong>午：</strong>${escapeHtml(d.meals.lunch)} ｜
+        <strong>晚：</strong>${escapeHtml(d.meals.dinner)}
+      </div>
+      <div id="dayBannerWeatherSlot">${buildDayBannerWeatherOverviewHtml(d.day)}</div>
+    `;
+    bindDaySummaryToggleAction(banner);
+    bindDaySummaryWeatherActions(banner.querySelector("#dayBannerWeatherSlot"));
+  }
+
+  function renderQuickJumpOptions() {
+    const select = document.getElementById("quickJumpSelect");
+    let html = `<option value="">🎯 快速選擇每天的飯店／景點／超商（點選直接跳轉地圖）...</option>`;
+
+    const daysToRender =
+      state.selectedDay === "all"
+        ? DATA.days
+        : DATA.days.filter((d) => d.day === Number(state.selectedDay));
+
+    daysToRender.forEach((d) => {
+      const dayItems = DATA.places.filter((p) => {
+        if (state.selectedDay !== "all") return p.days.includes(d.day);
+        if (p.category === "airport") return d.day === 1 || d.day === 8;
+        return p.primaryDay === d.day;
+      });
+
+      // Order: Airport/Spots/Hotel/Stores
+      const orderWeight = { airport: 1, spot: 2, hotel: 3, supermarket: 4, cvs: 5 };
+      dayItems.sort((a, b) => (orderWeight[a.category] || 9) - (orderWeight[b.category] || 9));
+
+      if (dayItems.length > 0) {
+        html += `<optgroup label="Day ${d.day}｜${escapeHtml(d.date)} ${escapeHtml(d.shortTitle)}">`;
+        dayItems.forEach((item) => {
+          const meta = getCategoryMeta(item.category);
+          const selected = state.selectedPlaceId === item.id ? "selected" : "";
+          const prefix =
+            item.category === "hotel"
+              ? `${meta.icon} [住宿飯店] `
+              : item.category === "spot"
+              ? `${meta.icon} [${item.seq || "景點"}] `
+              : `${meta.icon} [${meta.label}] `;
+          html += `<option value="${item.id}" ${selected}>${escapeHtml(prefix + item.name)}</option>`;
+        });
+        html += `</optgroup>`;
+      }
+    });
+
+    select.innerHTML = html;
+  }
+
+  function renderCategoryCounts() {
+    const dayFiltered = DATA.places.filter((p) => matchesDayFilter(p, state.selectedDay));
+    const counts = {
+      all: dayFiltered.length,
+      hotel: dayFiltered.filter((p) => p.category === "hotel").length,
+      spot: dayFiltered.filter((p) => p.category === "spot").length,
+      store: dayFiltered.filter((p) => p.category === "cvs" || p.category === "supermarket").length,
+      airport: dayFiltered.filter((p) => p.category === "airport").length
+    };
+
+    const defs = [
+      { key: "all", label: `全部 (${counts.all})` },
+      { key: "hotel", label: `🏨 飯店 (${counts.hotel})` },
+      { key: "spot", label: `📍 景點 (${counts.spot})` },
+      { key: "store", label: `🏪 超商超市 (${counts.store})` },
+      { key: "airport", label: `✈️ 機場 (${counts.airport})` }
+    ];
+
+    const container = document.getElementById("categoryFilters");
+    container.innerHTML = defs
+      .map(
+        (c) => `
+        <button type="button" class="cat-pill ${state.selectedCategory === c.key ? "active" : ""}" data-cat="${c.key}">
+          ${escapeHtml(c.label)}
+        </button>
+      `
+      )
+      .join("");
+
+    container.querySelectorAll(".cat-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedCategory = btn.getAttribute("data-cat");
+        renderCategoryCounts();
+        if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
+        renderPlacesList();
+        refreshWeatherUIInDOM();
+        refreshMapMarkers();
+      });
+    });
+
+    document.getElementById("resultCountText").textContent = `共顯示 ${ getFilteredPlaces().length } 個地點`;
+  }
+
+  function renderPlacesList() {
+    const container = document.getElementById("placesList");
+    const filtered = getFilteredPlaces();
+
+    if (filtered.length === 0) {
+      container.innerHTML = `
+        <div style="text-align:center;padding:30px 16px;color:#64748b;font-size:13px;">
+          此篩選條件下沒有符合的地點，請切換其他天數或類別。
+        </div>
+      `;
+      return;
+    }
+
+    // Group by Day when viewing all days, or order cleanly within selected day
+    const daysOrder =
+      state.selectedDay === "all" ? [1, 2, 3, 4, 5, 6, 7, 8] : [Number(state.selectedDay)];
+
+    const orderWeight = { airport: 1, spot: 2, hotel: 3, supermarket: 4, cvs: 5 };
+    let html = "";
+
+    daysOrder.forEach((dayNum) => {
+      const dayInfo = dayByNum.get(dayNum);
+      const groupItems = filtered.filter((p) => {
+        if (state.selectedDay === "all") {
+          return p.primaryDay === dayNum;
+        }
+        return p.days.includes(dayNum);
+      });
+
+      if (groupItems.length === 0) return;
+
+      groupItems.sort((a, b) => (orderWeight[a.category] || 9) - (orderWeight[b.category] || 9));
+
+      if (state.selectedDay === "all") {
+        html += `
+          <div class="day-group-header">
+            <span>Day ${dayNum}｜${escapeHtml(dayInfo ? dayInfo.date : "")}</span>
+            <span style="font-weight:500;font-size:11px;color:#475569;">${groupItems.length} 個地點</span>
+          </div>
+        `;
+      }
+
+      groupItems.forEach((place) => {
+        const meta = getCategoryMeta(place.category);
+        const isActive = state.selectedPlaceId === place.id ? "active" : "";
+
+        let subDesc = "";
+        let extraBadges = "";
+
+        if (place.category === "hotel") {
+          subDesc = `${place.zhName}｜設施：${(place.facilityTags || []).slice(0, 4).join("、")}…`;
+          if (place.isOnsen) {
+            extraBadges = `<span class="badge badge-onsen">♨️ 溫泉</span>`;
+          }
+        } else if (place.category === "spot") {
+          subDesc = place.intro;
+          extraBadges = `<span class="badge badge-day">${escapeHtml(place.seq || `Day ${place.primaryDay}`)}</span>`;
+        } else if (place.category === "airport") {
+          subDesc = place.flightNote || place.intro;
+        } else if (place.category === "cvs" || place.category === "supermarket") {
+          subDesc = `${place.walkBadge || ""}｜${place.hours || ""}`;
+        }
+
+        // Distance & Walking Time mini tags for convenience stores / supermarkets, or Weather mini badge for spots / hotels
+        let distTagsHtml = "";
+        if (place.category === "cvs" || place.category === "supermarket") {
+          const hotel = getPairedHotel(place);
+          const hDisp = getHotelToStoreRouteDisplay(place, hotel);
+          const uDisp = getUserToStoreRouteDisplay(place);
+
+          distTagsHtml = `
+            <div class="place-card-dist-row">
+              <span class="mini-dist-tag" data-store-hotel-tag="${place.id}">
+                🏨 飯店${escapeHtml(hDisp.walkTimeText.replace("🚶 ", ""))}｜${escapeHtml(
+            hDisp.routeDistText.replace("地圖路徑 ", "")
+          )}
+              </span>
+              <span class="mini-dist-tag gps" data-live-store-id="${place.id}">
+                ${escapeHtml(uDisp.miniTagText)}
+              </span>
+            </div>
+          `;
+        } else if (place.category === "spot" || place.category === "hotel") {
+          distTagsHtml = `
+            <div class="place-card-dist-row" data-weather-badge-slot="${place.id}">
+              ${buildMiniWeatherBadgeHtml(place)}
+            </div>
+          `;
+        }
+
+        html += `
+          <div class="place-card ${isActive}" data-place-id="${place.id}">
+            <div class="place-icon-box ${place.category}">${meta.icon}</div>
+            <div class="place-card-body">
+              <div class="place-card-top">
+                <span class="badge ${meta.badgeClass}">${escapeHtml(place.brand || meta.label)}</span>
+                ${extraBadges}
+              </div>
+              <div class="place-card-title">${escapeHtml(place.name)}</div>
+              <div class="place-card-desc">${escapeHtml(subDesc)}</div>
+              ${distTagsHtml}
+            </div>
+          </div>
+        `;
+      });
+    });
+
+    container.innerHTML = html;
+
+    container.querySelectorAll(".place-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const id = card.getAttribute("data-place-id");
+        selectPlace(id, { fly: true });
+      });
+    });
+  }
+
+  // ==================== Detail Panel Rendering ====================
+  function renderDetailCard(place) {
+    const wrapper = document.getElementById("detailCardWrapper");
+    if (!place) {
+      wrapper.classList.add("hidden");
+      wrapper.innerHTML = "";
+      return;
+    }
+
+    const meta = getCategoryMeta(place.category);
+    const dayObj = dayByNum.get(place.primaryDay);
+    const dayLabel = dayObj ? `Day ${dayObj.day} (${dayObj.date})` : `Day ${place.primaryDay}`;
+
+    let bodyHtml = "";
+    const photoHtml = place.image
+      ? `<img class="detail-photo" src="${escapeHtml(place.image)}" alt="${escapeHtml(place.name)}" loading="lazy" />`
+      : "";
+
+    // 1. 景點詳細介紹
+    if (place.category === "spot") {
+      bodyHtml = `
+        <div id="detail-weather-slot">${buildDetailWeatherCardHtml(place)}</div>
+        ${photoHtml}
+        <div class="detail-meta-list">
+          <div>📍 <strong>所在地區：</strong>${escapeHtml(place.region || "關東地區")}</div>
+          <div>🏷️ <strong>行程安排：</strong>${escapeHtml(place.tag || "景點參觀")}</div>
+        </div>
+        <div class="detail-intro-box">
+          <div style="font-weight:700;color:#be123c;margin-bottom:4px;">📖 景點介紹</div>
+          <div>${escapeHtml(place.intro)}</div>
+        </div>
+        <div class="detail-actions">
+          <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+            🗺️ 在 Google Maps 開啟
+          </a>
+        </div>
+      `;
+    }
+
+    // 2. 飯店設施清單與周邊超商
+    else if (place.category === "hotel") {
+      const tagsHtml = (place.facilityTags || [])
+        .map((t) => `<span class="facility-chip">${escapeHtml(t)}</span>`)
+        .join("");
+
+      const groupsHtml = (place.facilities || [])
+        .map(
+          (g) => `
+          <div class="facility-group">
+            <div class="facility-group-title">${escapeHtml(g.category)}</div>
+            <ul>
+              ${g.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+            </ul>
+          </div>
+        `
+        )
+        .join("");
+
+      // Find paired nearby stores (依地圖步行路徑排序與顯示步行時間)
+      const nearbyStores = DATA.places
+        .filter((p) => (p.category === "cvs" || p.category === "supermarket") && p.hotelId === place.id)
+        .map((store) => {
+          const disp = getHotelToStoreRouteDisplay(store, place);
+          const sortMeters = disp.route
+            ? disp.route.distanceMeters
+            : calcDistanceMeters(place.lat, place.lng, store.lat, store.lng);
+          return { store, disp, sortMeters };
+        })
+        .sort((a, b) => a.sortMeters - b.sortMeters);
+
+      const storesHtml =
+        nearbyStores.length > 0
+          ? `
+          <div class="nearby-stores-box">
+            <div class="nearby-stores-title">🏪 點選查看飯店周邊超商・超市地圖步行路線與時間：</div>
+            <div class="nearby-store-btns">
+              ${nearbyStores
+                .map(({ store, disp }) => {
+                  // 若該路線尚未快取，背景觸發計算
+                  if (!disp.ready) ensureHotelToStoreRoute(store);
+                  const rightLabel = disp.ready
+                    ? `${disp.walkTimeText.replace("🚶 ", "")}（${disp.routeDistText.replace("地圖路徑 ", "")}）➔`
+                    : "計算步行路線中 ➔";
+                  return `
+                  <button type="button" class="nearby-store-btn ${store.category === "supermarket" ? "market" : ""}" data-jump-store="${store.id}">
+                    <span>${store.category === "supermarket" ? "🛒" : "🏪"} ${escapeHtml(store.name)}</span>
+                    <span data-hotel-near-store="${store.id}" style="white-space:nowrap;margin-left:6px;">${escapeHtml(rightLabel)}</span>
+                  </button>
+                `;
+                })
+                .join("")}
+            </div>
+          </div>
+        `
+          : "";
+
+      bodyHtml = `
+        <div id="detail-weather-slot">${buildDetailWeatherCardHtml(place)}</div>
+        ${photoHtml}
+        <div class="detail-meta-list">
+          <div>📍 <strong>地址：</strong>${escapeHtml(place.address)}</div>
+          <div>📞 <strong>電話：</strong><a href="tel:${escapeHtml(place.tel)}">${escapeHtml(place.tel)}</a></div>
+          ${place.onsenNote ? `<div style="color:#dc2626;font-weight:600;">♨️ ${escapeHtml(place.onsenNote)}</div>` : ""}
+        </div>
+
+        <div style="font-size:13px;font-weight:700;color:#1e3a8a;margin-top:8px;">🛎️ 飯店館內設施一覽：</div>
+        <div class="facility-tags-wrap">${tagsHtml}</div>
+        <div class="facility-groups">${groupsHtml}</div>
+
+        <div class="shopping-tip-box">
+          <strong>🛍️ 周邊環境與採買建議：</strong><br/>
+          ${escapeHtml(place.shoppingTip)}
+        </div>
+        ${storesHtml}
+        <div class="detail-actions">
+          <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+            🗺️ Google Maps 飯店位置
+          </a>
+        </div>
+      `;
+    }
+
+    // 3. 超商＆超市（依真實地圖步行路徑顯示飯店步行時間、道路距離 ＆ 距離目前定位位置）
+    else if (place.category === "cvs" || place.category === "supermarket") {
+      const hotel = getPairedHotel(place);
+      const hDisp = getHotelToStoreRouteDisplay(place, hotel);
+      const uDisp = getUserToStoreRouteDisplay(place);
+
+      if (!hDisp.ready) {
+        ensureHotelToStoreRoute(place);
+      }
+
+      const slopeWarnHtml = hDisp.isWarn
+        ? `<div style="color:#b45309;font-weight:700;margin-top:3px;">⚠️ 山區／坡道路段（${escapeHtml(
+            place.walkBadge || "不建議夜間步行"
+          )}）</div>`
+        : "";
+
+      bodyHtml = `
+        <div class="distance-grid">
+          <div class="distance-box hotel-dist">
+            <div class="distance-label">🏨 飯店前往所需步行時間（地圖路徑）</div>
+            <div class="distance-value" id="detail-hotel-walk-time">${escapeHtml(hDisp.walkTimeText)}</div>
+            <div class="distance-sub">
+              <strong id="detail-hotel-route-dist" style="color:#1e40af;">${escapeHtml(hDisp.routeDistText)}</strong><br/>
+              起點：${escapeHtml(hotel ? hotel.zhName || hotel.name : "")}
+              ${slopeWarnHtml}
+            </div>
+          </div>
+
+          <div class="distance-box user-dist" id="detail-live-user-box">
+            <div class="distance-label">📍 目前定位位置前往</div>
+            <div class="distance-value" id="detail-live-user-val">${escapeHtml(uDisp.valueText)}</div>
+            <div class="distance-sub" id="detail-live-user-sub">${uDisp.subHtml}</div>
+          </div>
+        </div>
+
+        <div class="detail-meta-list">
+          <div>🕒 <strong>營業時間：</strong>${escapeHtml(place.hours || "請依現場公告為準")}</div>
+          <div>📍 <strong>門市地址：</strong>${escapeHtml(place.address || "")}</div>
+        </div>
+
+        <div class="shopping-tip-box" style="background:#f0fdf4;border-color:#bbf7d0;color:#14532d;">
+          💡 <strong>採買與路線提醒：</strong>${escapeHtml(place.note || "")}
+        </div>
+
+        <div class="detail-actions" style="flex-wrap:wrap;">
+          <a class="action-link-btn" href="${getGoogleMapsUrl(place, "walking")}" target="_blank" rel="noopener">
+            🚶 Google Maps 步行導航
+          </a>
+          ${
+            hotel
+              ? `<button type="button" class="action-link-btn secondary" data-jump-hotel="${hotel.id}">🏨 跳回當日飯店</button>`
+              : ""
+          }
+          ${
+            hDisp.isFallback || uDisp.isFallback
+              ? `<button type="button" class="action-link-btn secondary" id="retryWalkRouteBtn">🔄 重新規劃路線</button>`
+              : ""
+          }
+          ${
+            !state.userLocation
+              ? `<button type="button" class="action-link-btn secondary" id="detailLocateNowBtn">📍 立即定位</button>`
+              : ""
+          }
+        </div>
+      `;
+    }
+
+    // 4. 機場資訊
+    else if (place.category === "airport") {
+      const dateCtx = getCurrentDateContext();
+      const activeFlightsForAirport = (DATA.tripInfo.flights || []).filter((f) => {
+        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+        return win.active && (f.depAirportCode === place.code || f.arrAirportCode === place.code);
+      });
+
+      const embeddedBoardsHtml = activeFlightsForAirport
+        .map((f) => {
+          const win = getFlightWindowStatus(f, dateCtx.isoDate);
+          return buildOnScreenFidsBoardHtml(f, win, dateCtx);
+        })
+        .join("");
+
+      bodyHtml = `
+        ${photoHtml}
+        <div class="detail-meta-list">
+          <div>✈️ <strong>航班與集合資訊：</strong>${escapeHtml(place.flightNote || "")}</div>
+          <div>📍 <strong>所在地區：</strong>${escapeHtml(place.region || "")}</div>
+        </div>
+        ${embeddedBoardsHtml}
+        <div class="detail-intro-box" style="border-left-color:#6366f1;">
+          <div style="font-weight:700;color:#4338ca;margin-bottom:4px;">✈️ 機場說明</div>
+          <div>${escapeHtml(place.intro || "")}</div>
+        </div>
+        <div class="detail-actions" style="flex-wrap:wrap;">
+          <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
+            🗺️ 在 Google Maps 開啟
+          </a>
+        </div>
+      `;
+    }
+
+    wrapper.classList.remove("hidden");
+    wrapper.innerHTML = `
+      <div class="detail-card">
+        <div class="detail-card-header">
+          <div>
+            <div class="detail-badges">
+              <span class="badge ${meta.badgeClass}">${meta.icon} ${escapeHtml(place.brand || meta.label)}</span>
+              <span class="badge badge-day">${escapeHtml(place.seq || dayLabel)}</span>
+              ${place.isOnsen ? `<span class="badge badge-onsen">♨️ 關東五溫泉巡禮</span>` : ""}
+            </div>
+            <div class="detail-title">${escapeHtml(place.name)}</div>
+            ${place.zhName ? `<div class="detail-subtitle">${escapeHtml(place.zhName)}</div>` : ""}
+            ${place.subName ? `<div class="detail-subtitle">${escapeHtml(place.subName)}</div>` : ""}
+          </div>
+          <button type="button" class="close-detail-btn" id="closeDetailBtn" title="關閉詳細資訊">✕</button>
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+    wrapper.scrollTop = 0;
+
+    document.getElementById("closeDetailBtn").addEventListener("click", () => {
+      state.selectedPlaceId = null;
+      distanceLineLayer.clearLayers();
+      map.closePopup();
+      renderDetailCard(null);
+      renderPlacesList();
+      renderQuickJumpOptions();
+    });
+
+    wrapper.querySelectorAll("[data-jump-store]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectPlace(btn.getAttribute("data-jump-store"), { fly: true });
+      });
+    });
+
+    wrapper.querySelectorAll("[data-jump-hotel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectPlace(btn.getAttribute("data-jump-hotel"), { fly: true });
+      });
+    });
+
+    const locateBtn = document.getElementById("detailLocateNowBtn");
+    if (locateBtn) {
+      locateBtn.addEventListener("click", () => {
+        startLocationTracking({ flyToUser: false });
+      });
+    }
+
+    const retryRouteBtn = document.getElementById("retryWalkRouteBtn");
+    if (retryRouteBtn) {
+      retryRouteBtn.addEventListener("click", () => {
+        retryRouteBtn.textContent = "⏳ 重新規劃中...";
+        retryRouteBtn.disabled = true;
+        const p1 = ensureHotelToStoreRoute(place, true);
+        const p2 = state.userLocation ? ensureUserToStoreRoute(place, true) : Promise.resolve(null);
+        Promise.allSettled([p1, p2]).finally(() => {
+          if (state.selectedPlaceId === place.id) {
+            renderDetailCard(place);
+          }
+        });
+      });
+    }
+
+    bindFidsBoardActions(wrapper);
+    bindWeatherCardActions(wrapper, place);
+
+    // 若該景點或飯店尚未取得氣象資料，立即單點補抓
+    if ((place.category === "spot" || place.category === "hotel") && !state.weatherByPlaceId[place.id]) {
+      fetchSinglePlaceWeather(place);
+    }
+  }
+
+  // ==================== Place Selection ====================
+  function selectPlace(placeId, options = {}) {
+    const { fly = true, fromMarker = false } = options;
+    const place = placeById.get(placeId);
+    if (!place) return;
+
+    state.selectedPlaceId = placeId;
+    const meta = getCategoryMeta(place.category);
+
+    // Ensure marker is on map
+    const marker = markerByPlaceId.get(placeId);
+    if (marker && !markersLayer.hasLayer(marker)) {
+      markersLayer.addLayer(marker);
+    }
+
+    drawStoreDistanceLines(place);
+    renderDetailCard(place);
+    renderPlacesList();
+    renderQuickJumpOptions();
+
+    // 將選單捲動容器平滑移至詳細資訊卡片開頭，避免拉動外層手機視窗並保持下方清單可繼續下滑
+    const detailWrapper = document.getElementById("detailCardWrapper");
+    const scrollBody = document.getElementById("sidebarScrollBody");
+    if (scrollBody && detailWrapper && !detailWrapper.classList.contains("hidden")) {
+      scrollBody.scrollTo({
+        top: Math.max(0, detailWrapper.offsetTop - scrollBody.offsetTop),
+        behavior: "smooth"
+      });
+    }
+
+    if (fly) {
+      const alreadyThere =
+        map.getCenter().distanceTo([place.lat, place.lng]) < 5 && map.getZoom() === meta.zoom;
+      if (alreadyThere) {
+        if (marker) marker.openPopup();
+      } else {
+        state.pendingFlyOnGpsFix = false;
+        const flyToken = ++state.mapFlyToken;
+        map.flyTo([place.lat, place.lng], meta.zoom, {
+          duration: 0.85
+        });
+        if (marker) {
+          map.once("moveend", () => {
+            if (state.mapFlyToken === flyToken && state.selectedPlaceId === placeId) {
+              marker.openPopup();
+            }
+          });
+        }
+      }
+    } else if (marker && !marker.isPopupOpen()) {
+      marker.openPopup();
+    }
+  }
+
+  // ==================== Geolocation (Updates Every 60 Seconds + Click to Refresh Immediately) ====================
+  function updateGpsStatusUI(statusType, text) {
+    const dot = document.getElementById("gpsDot");
+    const label = document.getElementById("gpsStatusText");
+    const toggleBtn = document.getElementById("toggleAutoGpsBtn");
+
+    dot.className = "gps-dot";
+    if (statusType === "active") dot.classList.add("active");
+    if (statusType === "error") dot.classList.add("error");
+
+    label.textContent = text;
+
+    if (state.trackingEnabled) {
+      toggleBtn.classList.add("active-toggle");
+      toggleBtn.textContent = "🔄 60秒自動更新：開";
+    } else {
+      toggleBtn.classList.remove("active-toggle");
+      toggleBtn.textContent = "⏸️ 60秒自動更新：關";
+    }
+  }
+
+  function refreshLiveDistancesInDOM() {
+    if (!state.userLocation) return;
+
+    // 定位成功後移除詳細資訊卡內的「立即定位」按鈕，保持介面狀態一致
+    const detailLocateBtn = document.getElementById("detailLocateNowBtn");
+    if (detailLocateBtn) {
+      detailLocateBtn.remove();
+    }
+
+    // 依距離由近到遠將 2.5km 內可見超商排入單一節流佇列（位移未滿 50m 時直接命中快取、0 重複請求）
+    scheduleNearbyVisibleUserStoreRoutes();
+
+    // 1. 更新所有可見超商／超市的目前位置距離與地圖步行時間標籤
+    document.querySelectorAll("[data-live-store-id]").forEach((el) => {
+      const pid = el.getAttribute("data-live-store-id");
+      const p = placeById.get(pid);
+      if (p) {
+        const uDisp = getUserToStoreRouteDisplay(p);
+        el.textContent = uDisp.miniTagText;
+      }
+    });
+
+    // 2. 更新目前已開啟的超商／超市詳細資訊卡與地圖彈出視窗
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && (sel.category === "cvs" || sel.category === "supermarket")) {
+        enqueueUserStoreRoute(sel.id, true);
+        const uDisp = getUserToStoreRouteDisplay(sel);
+
+        const valEl = document.getElementById("detail-live-user-val");
+        const subEl = document.getElementById("detail-live-user-sub");
+        if (valEl && subEl) {
+          valEl.textContent = uDisp.valueText;
+          subEl.innerHTML = uDisp.subHtml;
+        }
+
+        const popupLiveEl = document.getElementById("popup-live-user-dist");
+        if (popupLiveEl) {
+          popupLiveEl.innerHTML = uDisp.popupHtml;
+        }
+
+        renderActualWalkingPolylines(sel);
+      }
+    }
+  }
+
+  function renderUserMarkerOnMap() {
+    if (!state.userLocation) return;
+    const { lat, lng, accuracy, updatedAt } = state.userLocation;
+    const popupContent = `
+      <div>
+        <span class="badge" style="background:#e0f2fe;color:#0369a1;">🔵 目前定位位置</span>
+        <div class="popup-title">您的即時位置</div>
+        <div style="font-size:12px;color:#334155;margin-top:4px;">
+          緯度：${lat.toFixed(6)}<br/>
+          經度：${lng.toFixed(6)}<br/>
+          精準度：約 ±${Math.round(accuracy)} 公尺<br/>
+          更新時間：${formatTimeHHMMSS(updatedAt)}（每 60 秒自動更新）
+        </div>
+      </div>
+    `;
+
+    if (!userMarker) {
+      const gpsIcon = L.divIcon({
+        className: "custom-pin-wrapper",
+        html: `
+          <div class="user-gps-marker">
+            <div class="user-gps-ring"></div>
+            <div class="user-gps-core"></div>
+          </div>
+        `,
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+        popupAnchor: [0, -12]
+      });
+
+      userMarker = L.marker([lat, lng], {
+        icon: gpsIcon,
+        zIndexOffset: 1000
+      }).addTo(map);
+      userMarker.bindPopup(popupContent);
+
+      userAccuracyCircle = L.circle([lat, lng], {
+        radius: Math.min(Math.max(accuracy || 25, 15), 2500),
+        color: "#0284c7",
+        weight: 1.2,
+        fillColor: "#38bdf8",
+        fillOpacity: 0.14
+      }).addTo(map);
+    } else {
+      userMarker.setLatLng([lat, lng]);
+      userMarker.setPopupContent(popupContent);
+      userAccuracyCircle.setLatLng([lat, lng]);
+      userAccuracyCircle.setRadius(Math.min(Math.max(accuracy || 25, 15), 2500));
+    }
+  }
+
+  function pollUserLocation(flyOnFix = false, isManualImmediate = false) {
+    if (!("geolocation" in navigator)) {
+      updateGpsStatusUI("error", "此瀏覽器不支援 GPS 定位");
+      return;
+    }
+    if (flyOnFix) {
+      state.pendingFlyOnGpsFix = true;
+    }
+    if (state.RequestInFlight && !isManualImmediate) return;
+
+    if (isManualImmediate) {
+      updateGpsStatusUI("active", "🔄 正在即時更新目前位置...");
+    }
+
+    const reqToken = ++state.gpsRequestToken;
+    state.RequestInFlight = true;
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        if (reqToken !== state.gpsRequestToken) return;
+        state.RequestInFlight = false;
+        const nowMs = Date.now();
+        const rawTs =
+          position && typeof position.timestamp === "number" ? position.timestamp : 0;
+        // 僅當硬體 timestamp 為合法 Unix Epoch 時間（誤差 1 小時內）才採用，防止部分行動驅動回傳開機相對毫秒
+        const fixTime =
+          rawTs > 0 && Math.abs(nowMs - rawTs) < 3600 * 1000 ? new Date(rawTs) : new Date(nowMs);
+        state.userLocation = {
+          lat: position.coords.latitude,
+          lng: position.coords.longitude,
+          accuracy: position.coords.accuracy || 20,
+          updatedAt: fixTime
+        };
+        state.nextUpdateSec = 60;
+
+        renderUserMarkerOnMap();
+        refreshLiveDistancesInDOM();
+
+        if (state.trackingEnabled) {
+          updateGpsStatusUI(
+            "active",
+            `定位中（${formatTimeHHMMSS(state.userLocation.updatedAt)}｜${state.nextUpdateSec}s・點選即時更新）`
+          );
+        } else {
+          updateGpsStatusUI(
+            "idle",
+            `已更新位置（${formatTimeHHMMSS(state.userLocation.updatedAt)}・點選再次更新）`
+          );
+        }
+
+        const shouldOpenPopup = Boolean(flyOnFix || state.pendingFlyOnGpsFix);
+        const shouldFly = Boolean(shouldOpenPopup || state.followUser);
+        state.pendingFlyOnGpsFix = false;
+
+        if (shouldFly) {
+          const targetZoom = Math.max(map.getZoom(), 15);
+          const distFromCenter = map
+            .getCenter()
+            .distanceTo([state.userLocation.lat, state.userLocation.lng]);
+          if (distFromCenter < 12 && map.getZoom() >= targetZoom) {
+            if (shouldOpenPopup && userMarker) userMarker.openPopup();
+          } else {
+            const flyToken = ++state.mapFlyToken;
+            map.flyTo([state.userLocation.lat, state.userLocation.lng], targetZoom, {
+              duration: 0.85
+            });
+            if (shouldOpenPopup && userMarker) {
+              map.once("moveend", () => {
+                if (state.mapFlyToken === flyToken) userMarker.openPopup();
+              });
+            }
+          }
+        }
+      },
+      (err) => {
+        if (reqToken !== state.gpsRequestToken) return;
+        state.RequestInFlight = false;
+        state.pendingFlyOnGpsFix = false;
+        if (err.code === 1) {
+          // PERMISSION_DENIED
+          stopLocationTracking();
+          updateGpsStatusUI("error", "定位權限未允許（點選重新授權定位）");
+        } else {
+          state.nextUpdateSec = 60;
+          updateGpsStatusUI("error", "定位訊號取得中，60s 後重試（可點選立即重試）");
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 0,
+        timeout: 8500
+      }
+    );
+  }
+
+  // 支援點選「定位中」狀態膠囊立即更新目前位置，並重設 60 秒自動更新計時器
+  function triggerImmediateLocationRefresh(flyToUser = false) {
+    if (!state.trackingEnabled) {
+      startLocationTracking({ flyToUser });
+      return;
+    }
+    if (state.pollTimerId) clearInterval(state.pollTimerId);
+    state.nextUpdateSec = 60;
+    pollUserLocation(flyToUser, true);
+    state.pollTimerId = setInterval(() => {
+      if (state.trackingEnabled) {
+        pollUserLocation(false, false);
+      }
+    }, LOCATION_UPDATE_INTERVAL_MS);
+  }
+
+  function startLocationTracking(options = {}) {
+    const { flyToUser = false } = options;
+    if (!("geolocation" in navigator)) {
+      updateGpsStatusUI("error", "此裝置不支援定位功能");
+      return;
+    }
+
+    state.trackingEnabled = true;
+    state.nextUpdateSec = 60;
+    updateGpsStatusUI("active", "正在取得目前 GPS 位置...");
+
+    if (state.pollTimerId) clearInterval(state.pollTimerId);
+    if (state.countdownTimerId) clearInterval(state.countdownTimerId);
+
+    // 立即定位一次
+    pollUserLocation(flyToUser, true);
+
+    // 每 60 秒更新一次定位位置
+    state.pollTimerId = setInterval(() => {
+      if (state.trackingEnabled) {
+        pollUserLocation(false, false);
+      }
+    }, LOCATION_UPDATE_INTERVAL_MS);
+
+    // 每秒更新倒數顯示，讓使用者清楚看到 60 秒更新週期並可隨時點選即時刷新
+    state.countdownTimerId = setInterval(() => {
+      if (!state.trackingEnabled) return;
+      state.nextUpdateSec = Math.max(1, state.nextUpdateSec - 1);
+      if (state.userLocation && !state.RequestInFlight) {
+        updateGpsStatusUI(
+          "active",
+          `定位中（${formatTimeHHMMSS(state.userLocation.updatedAt)}｜${state.nextUpdateSec}s・點選即時更新）`
+        );
+      }
+    }, 1000);
+  }
+
+  function stopLocationTracking() {
+    state.trackingEnabled = false;
+    state.followUser = false;
+    state.pendingFlyOnGpsFix = false;
+    state.gpsRequestToken++;
+    state.RequestInFlight = false;
+    document.getElementById("followUserBtn").classList.remove("follow-on");
+
+    if (state.pollTimerId) {
+      clearInterval(state.pollTimerId);
+      state.pollTimerId = null;
+    }
+    if (state.countdownTimerId) {
+      clearInterval(state.countdownTimerId);
+      state.countdownTimerId = null;
+    }
+    updateGpsStatusUI("idle", "自動定位已暫停（點選此處可立即定位）");
+  }
+
+  // ==================== Real-Time Local Weather Engine (Open-Meteo JMA + ECMWF) ====================
+  function getWmoWeatherInfo(code) {
+    if (code == null || code === "" || Number.isNaN(Number(code))) {
+      return { icon: "❔", text: "預報未提供", isSnow: false, isUnknown: true };
+    }
+    const c = Number(code);
+    switch (c) {
+      case 0:
+        return { icon: "☀️", text: "晴朗", isSnow: false };
+      case 1:
+        return { icon: "🌤️", text: "大致晴朗", isSnow: false };
+      case 2:
+        return { icon: "⛅", text: "晴時多雲", isSnow: false };
+      case 3:
+        return { icon: "☁️", text: "陰天", isSnow: false };
+      case 45:
+      case 48:
+        return { icon: "🌫️", text: "有霧", isSnow: false };
+      case 51:
+      case 53:
+      case 55:
+        return { icon: "🌦️", text: "毛毛雨", isSnow: false };
+      case 56:
+      case 57:
+        return { icon: "🌨️", text: "凍毛毛雨", isSnow: true };
+      case 61:
+        return { icon: "🌧️", text: "小雨", isSnow: false };
+      case 63:
+        return { icon: "🌧️", text: "中雨", isSnow: false };
+      case 65:
+        return { icon: "🌧️", text: "大雨", isSnow: false };
+      case 66:
+      case 67:
+        return { icon: "🌨️", text: "凍雨", isSnow: true };
+      case 71:
+        return { icon: "❄️", text: "小雪", isSnow: true };
+      case 73:
+        return { icon: "❄️", text: "中雪", isSnow: true };
+      case 75:
+        return { icon: "❄️", text: "大雪", isSnow: true };
+      case 77:
+        return { icon: "❄️", text: "雪粒", isSnow: true };
+      case 80:
+      case 81:
+      case 82:
+        return { icon: "🌦️", text: "短暫陣雨", isSnow: false };
+      case 85:
+      case 86:
+        return { icon: "🌨️", text: "陣雪", isSnow: true };
+      case 95:
+      case 96:
+      case 99:
+        return { icon: "⛈️", text: "雷陣雨", isSnow: false };
+      default:
+        return { icon: "🌤️", text: "多雲時晴", isSnow: false };
+    }
+  }
+
+  function getTargetDayInfoForPlace(place) {
+    let dayNum = place.primaryDay || 1;
+    if (
+      state.selectedDay !== "all" &&
+      Array.isArray(place.days) &&
+      place.days.includes(Number(state.selectedDay))
+    ) {
+      dayNum = Number(state.selectedDay);
+    }
+    const dayObj = dayByNum.get(dayNum);
+    return {
+      dayNum,
+      isoDate: dayObj ? dayObj.isoDate : "2026-12-19",
+      dateLabel: dayObj ? dayObj.date : `Day ${dayNum}`
+    };
+  }
+
+  function addOneDayIso(isoDate) {
+    const parts = isoDate.split("-").map(Number);
+    const dt = new Date(parts[0], parts[1] - 1, parts[2] + 1);
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, "0");
+    const d = String(dt.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function metersToSnowDepthCm(valMeters) {
+    if (valMeters == null || isNaN(valMeters)) return null;
+    if (valMeters <= 0) return 0;
+    const cm = valMeters * 100;
+    if (cm < 0.1) return 0;
+    return cm >= 10 ? Math.round(cm) : Math.round(cm * 10) / 10;
+  }
+
+  function formatPopText(pop, withLabel = false) {
+    if (pop == null || Number.isNaN(Number(pop))) {
+      return withLabel ? "降雨機率 未提供" : "--";
+    }
+    return withLabel ? `降雨機率 ${pop}%` : `${pop}%`;
+  }
+
+  function resolvePlaceForecastForDay(place, dayNum, roleType) {
+    const raw = state.weatherByPlaceId[place.id];
+    if (!raw || !raw.daily || !Array.isArray(raw.daily.time) || raw.daily.time.length === 0) {
+      return null;
+    }
+
+    const dayObj = dayByNum.get(dayNum);
+    let targetIso = dayObj ? dayObj.isoDate : null;
+    if (!targetIso && dayNum > 1) {
+      const prevObj = dayByNum.get(dayNum - 1);
+      if (prevObj) targetIso = addOneDayIso(prevObj.isoDate);
+    }
+    if (!targetIso) targetIso = "2026-12-19";
+
+    const dateLabel = dayObj ? dayObj.date : targetIso.slice(5).replace("-", "/");
+    const dateCtx = getCurrentDateContext();
+
+    let dayIdx = raw.daily.time.indexOf(targetIso);
+    let isTripDateForecast = true;
+
+    if (dayIdx === -1) {
+      isTripDateForecast = false;
+      // 若已超過行程日期範圍（例如未來年份瀏覽），入住日回退至今日，隔日回退至明日
+      const fallbackBaseIso =
+        roleType === "hotel-nextday" ? addOneDayIso(dateCtx.isoDate) : dateCtx.isoDate;
+      dayIdx = raw.daily.time.indexOf(fallbackBaseIso);
+      if (dayIdx === -1) {
+        dayIdx = Math.min(roleType === "hotel-nextday" ? 3 : 2, raw.daily.time.length - 1);
+      }
+    }
+
+    const activeIso = raw.daily.time[dayIdx];
+    const wmo = getWmoWeatherInfo(raw.daily.weather_code ? raw.daily.weather_code[dayIdx] : null);
+    const tMax = raw.daily.temperature_2m_max ? raw.daily.temperature_2m_max[dayIdx] : null;
+    const tMin = raw.daily.temperature_2m_min ? raw.daily.temperature_2m_min[dayIdx] : null;
+    const appMax = raw.daily.apparent_temperature_max
+      ? raw.daily.apparent_temperature_max[dayIdx]
+      : null;
+    const appMin = raw.daily.apparent_temperature_min
+      ? raw.daily.apparent_temperature_min[dayIdx]
+      : null;
+    const rawPop =
+      raw.daily.precipitation_probability_max &&
+      raw.daily.precipitation_probability_max[dayIdx] != null
+        ? Number(raw.daily.precipitation_probability_max[dayIdx])
+        : null;
+    const pop = rawPop != null && !Number.isNaN(rawPop) ? Math.round(rawPop) : null;
+
+    const rawSnow =
+      raw.daily.snowfall_sum && raw.daily.snowfall_sum[dayIdx] != null
+        ? Number(raw.daily.snowfall_sum[dayIdx])
+        : null;
+    const snowCm =
+      rawSnow != null && !Number.isNaN(rawSnow) ? Math.round(rawSnow * 10) / 10 : null;
+
+    const windMax =
+      raw.daily.wind_speed_10m_max && raw.daily.wind_speed_10m_max[dayIdx] != null
+        ? raw.daily.wind_speed_10m_max[dayIdx]
+        : null;
+
+    // 計算當日預估最大地面積雪厚度 (由 hourly.snow_depth 公尺換算為公分 cm)
+    let snowDepthCm = null;
+    if (
+      raw.hourly &&
+      Array.isArray(raw.hourly.time) &&
+      Array.isArray(raw.hourly.snow_depth)
+    ) {
+      let maxDepthMeters = null;
+      for (let i = 0; i < raw.hourly.time.length; i++) {
+        const tStr = raw.hourly.time[i];
+        if (typeof tStr === "string" && tStr.indexOf(activeIso) === 0) {
+          const v = raw.hourly.snow_depth[i];
+          if (v != null && !isNaN(v)) {
+            if (maxDepthMeters == null || v > maxDepthMeters) {
+              maxDepthMeters = v;
+            }
+          }
+        }
+      }
+      if (maxDepthMeters != null) {
+        snowDepthCm = metersToSnowDepthCm(maxDepthMeters);
+      }
+    }
+
+    // 依角色擷取三個關鍵時段分時預報（含分時積雪厚度）
+    const periods = [];
+    if (raw.hourly && Array.isArray(raw.hourly.time)) {
+      let checkpoints;
+      if (roleType === "hotel-checkin") {
+        checkpoints = [
+          { label: "入住 15:00", timeKey: `${activeIso}T15:00` },
+          { label: "晚餐 18:00", timeKey: `${activeIso}T18:00` },
+          { label: "夜間 21:00", timeKey: `${activeIso}T21:00` }
+        ];
+      } else if (roleType === "hotel-nextday") {
+        checkpoints = [
+          { label: "清晨 07:00", timeKey: `${activeIso}T07:00` },
+          { label: "退房 09:00", timeKey: `${activeIso}T09:00` },
+          { label: "中午 12:00", timeKey: `${activeIso}T12:00` }
+        ];
+      } else {
+        checkpoints = [
+          { label: "上午 09:00", timeKey: `${activeIso}T09:00` },
+          { label: "下午 14:00", timeKey: `${activeIso}T14:00` },
+          { label: "傍晚 18:00", timeKey: `${activeIso}T18:00` }
+        ];
+      }
+
+      checkpoints.forEach((cp) => {
+        const hIdx = raw.hourly.time.indexOf(cp.timeKey);
+        if (hIdx !== -1) {
+          const hw = getWmoWeatherInfo(
+            raw.hourly.weather_code ? raw.hourly.weather_code[hIdx] : null
+          );
+          const ht =
+            raw.hourly.temperature_2m && raw.hourly.temperature_2m[hIdx] != null
+              ? `${Math.round(raw.hourly.temperature_2m[hIdx])}°C`
+              : "--";
+          const rawHp =
+            raw.hourly.precipitation_probability &&
+            raw.hourly.precipitation_probability[hIdx] != null
+              ? Number(raw.hourly.precipitation_probability[hIdx])
+              : null;
+          const hpStr =
+            rawHp != null && !Number.isNaN(rawHp) ? `💧${Math.round(rawHp)}%` : "💧--";
+          const hSnowCm =
+            raw.hourly.snow_depth && raw.hourly.snow_depth[hIdx] != null
+              ? metersToSnowDepthCm(raw.hourly.snow_depth[hIdx])
+              : null;
+          const popAndSnowStr =
+            hSnowCm != null && hSnowCm > 0 ? `${hpStr}・❄️${hSnowCm}cm` : hpStr;
+          periods.push({
+            label: cp.label,
+            icon: hw.icon,
+            tempStr: ht,
+            popStr: popAndSnowStr
+          });
+        }
+      });
+    }
+
+    // 目前當地即時實況（含目前即時地面積雪厚度）
+    let currentSummary = null;
+    if (raw.current && raw.current.temperature_2m != null) {
+      const cw = getWmoWeatherInfo(raw.current.weather_code);
+      currentSummary = {
+        icon: cw.icon,
+        text: cw.text,
+        temp: Math.round(raw.current.temperature_2m * 10) / 10,
+        apparent:
+          raw.current.apparent_temperature != null
+            ? Math.round(raw.current.apparent_temperature * 10) / 10
+            : null,
+        humidity: raw.current.relative_humidity_2m,
+        wind: raw.current.wind_speed_10m != null ? Math.round(raw.current.wind_speed_10m) : null,
+        snowDepthCm:
+          raw.current.snow_depth != null ? metersToSnowDepthCm(raw.current.snow_depth) : null
+      };
+    }
+
+    const isToday = activeIso === dateCtx.isoDate;
+    const tripShortDate = dateLabel.split(" ")[0];
+    const refShortDate = activeIso.slice(5).replace("-", "/");
+    let headerLabel;
+    let unavailNotice = "";
+
+    if (roleType === "hotel-checkin") {
+      if (isTripDateForecast) {
+        headerLabel = `🌙 入住當日預報（Day ${dayNum}・${dateLabel}）`;
+      } else {
+        headerLabel = `📍 飯店當地目前參考天氣（${refShortDate}）`;
+        unavailNotice = `⏳ 行程入住日（Day ${dayNum}・${dateLabel}）預報尚未發布或已過期，以下為當地目前最新氣象參考（${refShortDate}）：`;
+      }
+    } else if (roleType === "hotel-nextday") {
+      if (isTripDateForecast) {
+        headerLabel = `🌅 隔日退房當地預報（Day ${dayNum}・${dateLabel}）`;
+      } else {
+        headerLabel = `📍 飯店當地隔日參考天氣（${refShortDate}）`;
+      }
+    } else {
+      if (isTripDateForecast) {
+        headerLabel = isToday
+          ? `今日當地天氣預報（${dateLabel}）`
+          : `行程當日當地預報（Day ${dayNum}・${dateLabel}）`;
+      } else {
+        headerLabel = `📍 當地目前參考天氣（${refShortDate}）`;
+        unavailNotice = `⏳ 行程當日（Day ${dayNum}・${dateLabel}）預報尚未發布或已過期，以下為當地目前最新氣象參考（${refShortDate}）：`;
+      }
+    }
+
+    const shortDateTag = isTripDateForecast ? tripShortDate : refShortDate;
+
+    return {
+      dayNum,
+      isTripDateForecast,
+      tripShortDate,
+      refShortDate,
+      unavailNotice,
+      headerLabel,
+      shortDateTag,
+      wmo,
+      tMax: tMax != null ? Math.round(tMax) : null,
+      tMin: tMin != null ? Math.round(tMin) : null,
+      appMax: appMax != null ? Math.round(appMax) : null,
+      appMin: appMin != null ? Math.round(appMin) : null,
+      pop,
+      snowCm,
+      snowDepthCm,
+      windMax: windMax != null ? Math.round(windMax) : null,
+      elevation: raw.elevation != null ? Math.round(raw.elevation) : null,
+      periods,
+      current: currentSummary,
+      fetchedAt: raw.fetchedAt
+    };
+  }
+
+  function resolvePlaceForecastSummary(place) {
+    if (place.category === "hotel") {
+      return resolvePlaceForecastForDay(place, place.primaryDay, "hotel-checkin");
+    }
+    const target = getTargetDayInfoForPlace(place);
+    return resolvePlaceForecastForDay(place, target.dayNum, "spot");
+  }
+
+  function buildClothingAdvice(summary, nextDaySummary) {
+    if (!summary) return "";
+    const tips = [];
+    const min1 = summary.tMin != null ? summary.tMin : 5;
+    const min2 = nextDaySummary && nextDaySummary.tMin != null ? nextDaySummary.tMin : min1;
+    const lowestMin = Math.min(min1, min2);
+    const maxDepth = Math.max(
+      summary.snowDepthCm || 0,
+      nextDaySummary && nextDaySummary.snowDepthCm != null ? nextDaySummary.snowDepthCm : 0
+    );
+    const anySnow =
+      maxDepth > 0 ||
+      (summary.snowCm || 0) > 0 ||
+      summary.wmo.isSnow ||
+      (nextDaySummary && ((nextDaySummary.snowCm || 0) > 0 || nextDaySummary.wmo.isSnow));
+    const maxPop = Math.max(
+      summary.pop != null ? summary.pop : -1,
+      nextDaySummary && nextDaySummary.pop != null ? nextDaySummary.pop : -1
+    );
+
+    if (maxDepth >= 1) {
+      tips.push(`❄️ 預估地面積雪約 ${maxDepth} cm，請務必穿著防滑防水鞋靴並備妥手套、毛帽`);
+    } else if (anySnow) {
+      tips.push("❄️ 住宿／行程期間預報有降雪或薄雪機會，請穿著防滑保暖鞋靴並備妥手套、毛帽");
+    } else if (lowestMin <= 0) {
+      tips.push("🧣 最低溫達冰點上下，建議厚羽絨外套＋發熱衣、圍巾手套與暖暖包");
+    } else if (lowestMin <= 6) {
+      tips.push("🧥 早晚寒冷，建議保暖大衣或羽絨衣搭配洋蔥式穿法（室內暖氣強）");
+    } else {
+      tips.push("👕 氣溫偏涼舒適，建議長袖毛衣搭配防風保暖外套");
+    }
+
+    if (maxPop >= 40 && !anySnow) {
+      tips.push(`☔ 最高降雨機率 ${maxPop}%，建議隨身攜帶摺疊傘`);
+    }
+    return tips.join("；") + "。";
+  }
+
+  function buildMiniWeatherBadgeHtml(place) {
+    const hasRecord = Boolean(state.weatherByPlaceId[place.id]);
+    if (place.category === "hotel") {
+      const s1 = resolvePlaceForecastForDay(place, place.primaryDay, "hotel-checkin");
+      const s2 = resolvePlaceForecastForDay(place, place.primaryDay + 1, "hotel-nextday");
+      if (!s1 || s1.tMin == null || s1.tMax == null) {
+        return `<span class="mini-weather-tag">${
+          hasRecord ? "❔ 飯店預報資料未提供" : "🌤️ 飯店跨日氣象載入中..."
+        }</span>`;
+      }
+      const snow1 =
+        (s1.snowDepthCm || 0) > 0 || (s1.snowCm || 0) > 0 || s1.wmo.isSnow ? "snow" : "";
+      const sd1 = s1.snowDepthCm != null && s1.snowDepthCm > 0 ? ` ❄️積雪${s1.snowDepthCm}cm` : "";
+      const label1 = s1.isTripDateForecast
+        ? `🌙 入住 ${escapeHtml(s1.shortDateTag)}`
+        : `⏳ 入住 ${escapeHtml(s1.tripShortDate)} 未發布｜目前參考(${escapeHtml(s1.refShortDate)})`;
+      let html = `
+        <span class="mini-weather-tag ${snow1}">
+          ${label1} ${s1.wmo.icon} ${s1.tMin}°~${s1.tMax}°C 💧${escapeHtml(formatPopText(s1.pop))}${escapeHtml(sd1)}
+        </span>
+      `;
+      if (s2 && s2.tMin != null && s2.tMax != null) {
+        const snow2 =
+          (s2.snowDepthCm || 0) > 0 || (s2.snowCm || 0) > 0 || s2.wmo.isSnow ? "snow" : "";
+        const sd2 = s2.snowDepthCm != null && s2.snowDepthCm > 0 ? ` ❄️積雪${s2.snowDepthCm}cm` : "";
+        const label2 = s2.isTripDateForecast
+          ? `🌅 隔日 ${escapeHtml(s2.shortDateTag)}`
+          : `📍 隔日參考(${escapeHtml(s2.refShortDate)})`;
+        html += `
+          <span class="mini-weather-tag ${snow2}">
+            ${label2} ${s2.wmo.icon} ${s2.tMin}°~${s2.tMax}°C 💧${escapeHtml(formatPopText(s2.pop))}${escapeHtml(sd2)}
+          </span>
+        `;
+      }
+      return html;
+    }
+
+    const s = resolvePlaceForecastSummary(place);
+    if (!s || s.tMin == null || s.tMax == null) {
+      return `<span class="mini-weather-tag">${
+        hasRecord ? "❔ 當地預報資料未提供" : "🌤️ 當地氣象載入中..."
+      }</span>`;
+    }
+    const snowClass =
+      (s.snowDepthCm || 0) > 0 || (s.snowCm || 0) > 0 || s.wmo.isSnow ? "snow" : "";
+    const sdStr = s.snowDepthCm != null && s.snowDepthCm > 0 ? ` ｜ ❄️積雪 ${s.snowDepthCm}cm` : "";
+    const datePrefix = s.isTripDateForecast
+      ? escapeHtml(s.shortDateTag)
+      : `⏳ ${escapeHtml(s.tripShortDate)} 未發布｜目前參考(${escapeHtml(s.refShortDate)})`;
+    return `
+      <span class="mini-weather-tag ${snowClass}">
+        ${s.wmo.icon} ${datePrefix} ${escapeHtml(s.wmo.text)} ${s.tMin}°~${s.tMax}°C ｜ 💧${escapeHtml(
+      formatPopText(s.pop)
+    )}${escapeHtml(sdStr)}
+      </span>
+    `;
+  }
+
+  function buildPopupWeatherHtml(place) {
+    const hasRecord = Boolean(state.weatherByPlaceId[place.id]);
+    if (place.category === "hotel") {
+      const s1 = resolvePlaceForecastForDay(place, place.primaryDay, "hotel-checkin");
+      const s2 = resolvePlaceForecastForDay(place, place.primaryDay + 1, "hotel-nextday");
+      if (!s1 || s1.tMin == null || s1.tMax == null) {
+        return `<div class="popup-weather-box">${
+          hasRecord ? "❔ 飯店預報資料未提供" : "🌤️ 正在取得飯店跨日天氣預報..."
+        }</div>`;
+      }
+      const sd1 = s1.snowDepthCm != null && s1.snowDepthCm > 0 ? `・❄️積雪 ${s1.snowDepthCm}cm` : "";
+      const sd2 =
+        s2 && s2.snowDepthCm != null && s2.snowDepthCm > 0 ? `・❄️積雪 ${s2.snowDepthCm}cm` : "";
+      const unavailLine = !s1.isTripDateForecast
+        ? `<span style="color:#b45309;font-weight:700;">⏳ 入住日（${escapeHtml(
+            s1.tripShortDate
+          )}）預報尚未發布／已過期</span><br/>`
+        : "";
+      const prefix1 = s1.isTripDateForecast
+        ? `🌙 入住 ${escapeHtml(s1.shortDateTag)}`
+        : `📍 目前參考（${escapeHtml(s1.refShortDate)}）`;
+      const prefix2 =
+        s2 && s2.isTripDateForecast
+          ? `🌅 隔日 ${escapeHtml(s2.shortDateTag)}`
+          : s2
+          ? `📍 隔日參考（${escapeHtml(s2.refShortDate)}）`
+          : "";
+      const nextLine =
+        s2 && s2.tMin != null && s2.tMax != null
+          ? `<br/><strong>${prefix2}：${s2.wmo.icon} ${s2.tMin}°C ～ ${s2.tMax}°C（${escapeHtml(
+              s2.wmo.text
+            )}・💧${escapeHtml(formatPopText(s2.pop))}${escapeHtml(sd2)}）</strong>`
+          : "";
+      const nowSnowPart =
+        s1.current && s1.current.snowDepthCm != null && s1.current.snowDepthCm > 0
+          ? `・目前積雪 ${s1.current.snowDepthCm}cm`
+          : "";
+      const nowPart = s1.current
+        ? `<br/><span style="color:#475569;">🟢 目前當地實況：${s1.current.temp}°C ${s1.current.icon}${escapeHtml(nowSnowPart)}</span>`
+        : "";
+      return `
+        <div class="popup-weather-box">
+          ${unavailLine}<strong>${prefix1}：${s1.wmo.icon} ${s1.tMin}°C ～ ${s1.tMax}°C（${escapeHtml(
+        s1.wmo.text
+      )}・💧${escapeHtml(formatPopText(s1.pop))}${escapeHtml(sd1)}）</strong>${nextLine}${nowPart}
+        </div>
+      `;
+    }
+
+    const s = resolvePlaceForecastSummary(place);
+    if (!s || s.tMin == null || s.tMax == null) {
+      return `<div class="popup-weather-box">${
+        hasRecord ? "❔ 當地預報資料未提供" : "🌤️ 正在取得當地即時天氣預報..."
+      }</div>`;
+    }
+    const sdPart = s.snowDepthCm != null && s.snowDepthCm > 0 ? `｜❄️ 積雪厚度 ${s.snowDepthCm}cm` : "";
+    const nowPart = s.current ? `｜目前 ${s.current.temp}°C ${s.current.icon}` : "";
+    const unavailLine = !s.isTripDateForecast
+      ? `<span style="color:#b45309;font-weight:700;">⏳ 行程日（${escapeHtml(
+          s.tripShortDate
+        )}）預報尚未發布／已過期</span><br/>`
+      : "";
+    const titlePrefix = s.isTripDateForecast
+      ? `${s.wmo.icon} ${escapeHtml(s.shortDateTag)} 預報`
+      : `📍 目前參考（${escapeHtml(s.refShortDate)}） ${s.wmo.icon}`;
+    return `
+      <div class="popup-weather-box">
+        ${unavailLine}<strong>${titlePrefix}：${s.tMin}°C ～ ${s.tMax}°C（${escapeHtml(
+      s.wmo.text
+    )}）</strong><br/>
+        💧 ${escapeHtml(formatPopText(s.pop, true))}${escapeHtml(sdPart)}${escapeHtml(nowPart)}
+      </div>
+    `;
+  }
+
+  function renderForecastDayBodySection(s, includeElevation) {
+    const periodsHtml =
+      s.periods.length > 0
+        ? `
+        <div class="weather-hourly-strip">
+          ${s.periods
+            .map(
+              (p) => `
+              <div class="weather-period-box">
+                <span class="weather-period-label">${escapeHtml(p.label)}</span>
+                <span class="weather-period-temp">${p.icon} ${escapeHtml(p.tempStr)}</span>
+                <span class="weather-period-pop">${escapeHtml(p.popStr)}</span>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      `
+        : "";
+
+    const hasGroundSnow = s.snowDepthCm != null && s.snowDepthCm > 0;
+    const hasNewSnow = s.snowCm != null && s.snowCm > 0;
+    let snowAlertHtml = "";
+    if (hasGroundSnow || hasNewSnow) {
+      const parts = [];
+      if (hasGroundSnow) parts.push(`地面預估積雪厚度約 ${s.snowDepthCm} cm`);
+      if (hasNewSnow) parts.push(`當日新降雪量約 ${s.snowCm} cm`);
+      snowAlertHtml = `<div class="weather-snow-alert">❄️ ${parts.join("，")}，外出請留意路面結冰防滑與保暖！</div>`;
+    }
+
+    const snowDepthDisplay =
+      s.snowDepthCm != null ? `${s.snowDepthCm} cm` : "--";
+    const snowDepthStyle =
+      s.snowDepthCm != null && s.snowDepthCm > 0 ? "color:#312e81;font-weight:800;" : "";
+
+    return `
+      <div class="weather-main-row">
+        <div class="weather-hero-left">
+          <span class="weather-big-icon">${s.wmo.icon}</span>
+          <div>
+            <div class="weather-temp-range">${s.tMin}°C ～ ${s.tMax}°C</div>
+            <div class="weather-desc-text">
+              ${escapeHtml(s.wmo.text)}${
+      s.appMin != null && s.appMax != null ? `（體感 ${s.appMin}°～${s.appMax}°C）` : ""
+    }
+            </div>
+          </div>
+        </div>
+
+        <div class="weather-metrics-right">
+          <span>💧 降雨機率 <strong>${escapeHtml(formatPopText(s.pop))}</strong></span>
+          <span style="${snowDepthStyle}">❄️ 積雪厚度 <strong>${escapeHtml(snowDepthDisplay)}</strong></span>
+          ${s.windMax != null ? `<span>💨 最大風速 ${s.windMax} km/h</span>` : ""}
+          ${
+            includeElevation && s.elevation != null
+              ? `<span>⛰️ 海拔約 ${s.elevation.toLocaleString()} m</span>`
+              : ""
+          }
+        </div>
+      </div>
+      ${snowAlertHtml}
+      ${periodsHtml}
+    `;
+  }
+
+  function buildDetailWeatherCardHtml(place) {
+    const isHotel = place.category === "hotel";
+    const hasRecord = Boolean(state.weatherByPlaceId[place.id]);
+    const s = isHotel
+      ? resolvePlaceForecastForDay(place, place.primaryDay, "hotel-checkin")
+      : resolvePlaceForecastSummary(place);
+    const sNext = isHotel
+      ? resolvePlaceForecastForDay(place, place.primaryDay + 1, "hotel-nextday")
+      : null;
+
+    if (!s || s.tMin == null || s.tMax == null) {
+      const statusMsg = hasRecord
+        ? "❔ 此日期當地預報溫度資料尚未提供，可點擊右上角「更新」重試或查看氣象廳雲圖。"
+        : "🔄 正在連線取得此座標最新當地氣象預報...";
+      return `
+        <div class="weather-card">
+          <div class="weather-card-header">
+            <span class="weather-card-title">🌤️ ${isHotel ? "住宿跨日當地天氣預報" : "當日當地天氣預報"}</span>
+            <div style="display:inline-flex;align-items:center;gap:5px;">
+              <span class="weather-source-tag">日本氣象廳 JMA / ECMWF</span>
+              <button type="button" class="weather-refresh-btn" data-refresh-weather="1" title="重新取得最新天氣預報">🔄 更新</button>
+            </div>
+          </div>
+          <div style="font-size:12px;color:#64748b;padding:6px 0;">
+            ${statusMsg}
+          </div>
+        </div>
+      `;
+    }
+
+    const nextDayBlockHtml =
+      isHotel && sNext && sNext.tMin != null && sNext.tMax != null
+        ? `
+        <div class="weather-nextday-divider">
+          <div class="weather-nextday-label">${escapeHtml(sNext.headerLabel)}</div>
+          ${renderForecastDayBodySection(sNext, false)}
+        </div>
+      `
+        : "";
+
+    const currentBarHtml = s.current
+      ? `
+        <div class="weather-live-now-bar">
+          <span>🟢 <strong>當地目前即時實況：</strong>${s.current.icon} ${escapeHtml(
+          s.current.text
+        )} <strong>${s.current.temp}°C</strong>${
+          s.current.apparent != null ? `（體感 ${s.current.apparent}°C）` : ""
+        }</span>
+          <span style="color:#64748b;">${
+            s.current.snowDepthCm != null && s.current.snowDepthCm > 0
+              ? `目前積雪 ${s.current.snowDepthCm}cm・`
+              : ""
+          }${s.current.humidity != null ? `濕度 ${s.current.humidity}%` : ""}${
+          s.current.wind != null ? `・風速 ${s.current.wind}km/h` : ""
+        }</span>
+        </div>
+      `
+      : "";
+
+    const advice = buildClothingAdvice(s, sNext);
+    const updatedClock = s.fetchedAt ? formatTimeHHMMSS(s.fetchedAt) : "--:--:--";
+    const jmaLink = "https://www.jma.go.jp/bosai/weather_map/";
+
+    const fallbackNoticeHtml =
+      !s.isTripDateForecast && s.unavailNotice
+        ? `<div class="weather-fallback-notice">${escapeHtml(s.unavailNotice)}</div>`
+        : "";
+
+    return `
+      <div class="weather-card">
+        <div class="weather-card-header">
+          <span class="weather-card-title">${isHotel && s.isTripDateForecast ? "" : isHotel ? "" : s.isTripDateForecast ? "🌤️ " : ""}${escapeHtml(s.headerLabel)}</span>
+          <div style="display:inline-flex;align-items:center;gap:5px;">
+            <span class="weather-source-tag" title="資料整合日本氣象廳(JMA)與歐洲中期天氣預報中心(ECMWF)">JMA / Open-Meteo</span>
+            <button type="button" class="weather-refresh-btn" data-refresh-weather="1" title="重新取得最新天氣預報">🔄 更新</button>
+          </div>
+        </div>
+        ${fallbackNoticeHtml}
+
+        ${renderForecastDayBodySection(s, true)}
+        ${nextDayBlockHtml}
+        ${currentBarHtml}
+        <div class="weather-advice-bar">💡 ${escapeHtml(advice)}</div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:10.5px;color:#64748b;">
+          <span>⏱️ 最後更新：${updatedClock}（每 15 分鐘自動更新）</span>
+          <a href="${jmaLink}" target="_blank" rel="noopener noreferrer" style="color:#0284c7;text-decoration:none;font-weight:700;">
+            日本氣象廳雲圖 ➔
+          </a>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindWeatherCardActions(rootEl, place) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-refresh-weather]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        btn.textContent = "⏳ 更新中...";
+        fetchAllSpotsAndHotelsWeather(true).finally(() => {
+          if (place && state.selectedPlaceId === place.id) {
+            refreshWeatherUIInDOM();
+          }
+        });
+      });
+    });
+  }
+
+  function refreshWeatherUIInDOM() {
+    // 0. 更新 daySummaryBanner 內的當日景點即時天氣總覽（僅重綁天氣區塊，避免重複綁定收合按鈕）
+    if (state.selectedDay !== "all") {
+      const bannerSlot = document.getElementById("dayBannerWeatherSlot");
+      if (bannerSlot) {
+        bannerSlot.innerHTML = buildDayBannerWeatherOverviewHtml(Number(state.selectedDay));
+        bindDaySummaryWeatherActions(bannerSlot);
+      }
+    }
+
+    // 1. 更新清單內所有可見景點與飯店的迷你天氣徽章（不重置捲軸位置）
+    document.querySelectorAll("[data-weather-badge-slot]").forEach((slot) => {
+      const pid = slot.getAttribute("data-weather-badge-slot");
+      const p = placeById.get(pid);
+      if (p) {
+        slot.innerHTML = buildMiniWeatherBadgeHtml(p);
+      }
+    });
+
+    // 2. 更新目前已開啟的景點／飯店詳細卡片與地圖彈出視窗
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && (sel.category === "spot" || sel.category === "hotel")) {
+        const detailSlot = document.getElementById("detail-weather-slot");
+        if (detailSlot) {
+          detailSlot.innerHTML = buildDetailWeatherCardHtml(sel);
+          bindWeatherCardActions(detailSlot, sel);
+        }
+        const popupSlot = document.getElementById("popup-weather-slot");
+        if (popupSlot) {
+          popupSlot.innerHTML = buildPopupWeatherHtml(sel);
+        }
+      }
+    }
+  }
+
+  function buildOpenMeteoUrl(latsStr, lngsStr) {
+    return (
+      `https://api.open-meteo.com/v1/forecast?latitude=${latsStr}&longitude=${lngsStr}` +
+      `&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m,snow_depth` +
+      `&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,precipitation_probability_max,snowfall_sum,wind_speed_10m_max` +
+      `&hourly=temperature_2m,precipitation_probability,weather_code,snow_depth` +
+      `&forecast_days=16&past_days=2&timezone=Asia%2FTokyo`
+    );
+  }
+
+  // 同源 Open-Meteo 全球積雪模型請求（補足日本氣象廳 JMA 區域模型未輸出的 snow_depth 地表積雪厚度欄位）
+  function buildOpenMeteoSnowDepthUrl(latsStr, lngsStr) {
+    return (
+      `https://api.open-meteo.com/v1/forecast?latitude=${latsStr}&longitude=${lngsStr}` +
+      `&models=gfs_seamless&current=snow_depth&hourly=snow_depth` +
+      `&forecast_days=16&past_days=2&timezone=Asia%2FTokyo`
+    );
+  }
+
+  function mergeOpenMeteoSnowDepth(primaryItem, snowItem) {
+    if (!primaryItem || !snowItem) return primaryItem;
+
+    if (primaryItem.current && snowItem.current) {
+      if (primaryItem.current.snow_depth == null && snowItem.current.snow_depth != null) {
+        primaryItem.current.snow_depth = snowItem.current.snow_depth;
+      }
+    }
+
+    if (
+      primaryItem.hourly &&
+      Array.isArray(primaryItem.hourly.time) &&
+      snowItem.hourly &&
+      Array.isArray(snowItem.hourly.time) &&
+      Array.isArray(snowItem.hourly.snow_depth)
+    ) {
+      const snowByTime = new Map();
+      for (let i = 0; i < snowItem.hourly.time.length; i++) {
+        const val = snowItem.hourly.snow_depth[i];
+        if (val != null) {
+          snowByTime.set(snowItem.hourly.time[i], val);
+        }
+      }
+
+      if (!Array.isArray(primaryItem.hourly.snow_depth)) {
+        primaryItem.hourly.snow_depth = new Array(primaryItem.hourly.time.length).fill(null);
+      }
+
+      for (let j = 0; j < primaryItem.hourly.time.length; j++) {
+        if (primaryItem.hourly.snow_depth[j] == null) {
+          const tKey = primaryItem.hourly.time[j];
+          if (snowByTime.has(tKey)) {
+            primaryItem.hourly.snow_depth[j] = snowByTime.get(tKey);
+          }
+        }
+      }
+    }
+
+    return primaryItem;
+  }
+
+  function loadCachedWeather() {
+    try {
+      const raw = localStorage.getItem(WEATHER_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.savedAt || !parsed.byPlaceId || typeof parsed.byPlaceId !== "object") {
+        return;
+      }
+      const savedDate = new Date(parsed.savedAt);
+      const ageMs = Date.now() - savedDate.getTime();
+      // 保留 12 小時內的氣象快取供山區／弱網環境開啟即刻顯示，超過 14 分鐘仍會在背景自動刷新
+      if (isNaN(ageMs) || ageMs < 0 || ageMs > 12 * 3600 * 1000) {
+        return;
+      }
+      const restored = {};
+      Object.keys(parsed.byPlaceId).forEach((pid) => {
+        const entry = parsed.byPlaceId[pid];
+        if (entry && entry.daily) {
+          restored[pid] = {
+            ...entry,
+            fetchedAt: entry.fetchedAt ? new Date(entry.fetchedAt) : savedDate
+          };
+        }
+      });
+      if (Object.keys(restored).length > 0) {
+        state.weatherByPlaceId = restored;
+        state.weatherFetchedAt = savedDate;
+      }
+    } catch (_) {
+      // ignore localStorage read errors
+    }
+  }
+
+  function saveCachedWeather() {
+    try {
+      localStorage.setItem(
+        WEATHER_STORAGE_KEY,
+        JSON.stringify({
+          savedAt: (state.weatherFetchedAt || new Date()).toISOString(),
+          byPlaceId: state.weatherByPlaceId
+        })
+      );
+    } catch (_) {
+      // ignore localStorage quota / private mode errors
+    }
+  }
+
+  async function fetchSinglePlaceWeather(place) {
+    if (!place) return;
+    try {
+      const latStr = place.lat.toFixed(4);
+      const lngStr = place.lng.toFixed(4);
+      const [mainRes, snowRes] = await Promise.allSettled([
+        fetchWithTimeout(buildOpenMeteoUrl(latStr, lngStr), {}, 7000),
+        fetchWithTimeout(buildOpenMeteoSnowDepthUrl(latStr, lngStr), {}, 7000)
+      ]);
+
+      if (mainRes.status !== "fulfilled" || !mainRes.value.ok) return;
+      const mainJson = await mainRes.value.json();
+      const item = Array.isArray(mainJson) ? mainJson[0] : mainJson;
+
+      if (snowRes.status === "fulfilled" && snowRes.value.ok) {
+        try {
+          const snowJson = await snowRes.value.json();
+          const snowItem = Array.isArray(snowJson) ? snowJson[0] : snowJson;
+          mergeOpenMeteoSnowDepth(item, snowItem);
+        } catch (_) {
+          // ignore snow supplement parse error
+        }
+      }
+
+      if (item && item.daily) {
+        state.weatherByPlaceId[place.id] = {
+          ...item,
+          fetchedAt: new Date()
+        };
+        saveCachedWeather();
+        refreshWeatherUIInDOM();
+      }
+    } catch (_) {
+      // ignore single fetch failure
+    }
+  }
+
+  async function fetchAllSpotsAndHotelsWeather(force = false) {
+    if (state.weatherFetchInFlight) return;
+    if (
+      !force &&
+      state.weatherFetchedAt &&
+      Date.now() - state.weatherFetchedAt.getTime() < 14 * 60 * 1000
+    ) {
+      return;
+    }
+
+    const targets = DATA.places.filter((p) => p.category === "hotel" || p.category === "spot");
+    if (targets.length === 0) return;
+
+    state.weatherFetchInFlight = true;
+    try {
+      const lats = targets.map((p) => p.lat.toFixed(4)).join(",");
+      const lngs = targets.map((p) => p.lng.toFixed(4)).join(",");
+
+      const [mainRes, snowRes] = await Promise.allSettled([
+        fetchWithTimeout(buildOpenMeteoUrl(lats, lngs), {}, 9000),
+        fetchWithTimeout(buildOpenMeteoSnowDepthUrl(lats, lngs), {}, 9000)
+      ]);
+
+      if (mainRes.status !== "fulfilled" || !mainRes.value.ok) {
+        throw new Error("Open-Meteo HTTP unavailable");
+      }
+
+      const json = await mainRes.value.json();
+      const list = Array.isArray(json) ? json : [json];
+
+      let snowList = [];
+      if (snowRes.status === "fulfilled" && snowRes.value.ok) {
+        try {
+          const snowJson = await snowRes.value.json();
+          snowList = Array.isArray(snowJson) ? snowJson : [snowJson];
+        } catch (_) {
+          snowList = [];
+        }
+      }
+
+      const now = new Date();
+      targets.forEach((place, idx) => {
+        const item = list[idx];
+        if (item && item.daily) {
+          if (snowList[idx]) {
+            mergeOpenMeteoSnowDepth(item, snowList[idx]);
+          }
+          state.weatherByPlaceId[place.id] = {
+            ...item,
+            fetchedAt: now
+          };
+        }
+      });
+      state.weatherFetchedAt = now;
+      saveCachedWeather();
+      refreshWeatherUIInDOM();
+    } catch (_) {
+      // 若批次查詢因網路瞬斷失敗，當使用者點選個別景點或飯店時仍會自動觸發單點補抓
+    } finally {
+      state.weatherFetchInFlight = false;
+    }
+  }
+
+  // ==================== Real-Time On-Screen Flight Status Engine ====================
+  function extractClockHHMM(timeStr, fallbackStr) {
+    if (!timeStr) return fallbackStr || "--:--";
+    const trimmed = String(timeStr).trim();
+    const m = trimmed.match(/(\d{1,2}:\d{2})/);
+    return m ? m[1].padStart(5, "0") : fallbackStr || "--:--";
+  }
+
+  function classifyFlightStatus(rawStatusText, flight, nowDate, adsbInfo, hasLiveOfficial) {
+    const s = String(rawStatusText || "").trim();
+    const upper = s.toUpperCase();
+    const hasInAirAdsb = Boolean(adsbInfo && adsbInfo.inAir);
+
+    const dep = new Date(flight.depIso);
+    const arr = new Date(flight.arrIso);
+    const totalMs = Math.max(1, arr.getTime() - dep.getTime());
+    const elapsedPct = Math.min(
+      96,
+      Math.max(5, Math.round(((nowDate.getTime() - dep.getTime()) / totalMs) * 100))
+    );
+
+    const isNegatedOrPlanned =
+      /尚未|未起飛|未離站|未離場|未出發|未飛|未到達|未抵達|未到|未降落|預計|預定|準備|延後|推遲|ESTIMATED|EXPECTED|SCHEDULED|\bNOT\b|PRE-/.test(
+        upper
+      );
+
+    // 1. 取消 / 停飛（最高優先，絕不被 ADS-B 訊號覆蓋）
+    if (/取消|停飛|CANCEL/.test(upper)) {
+      return {
+        badgeText: `🔴 ${s}`,
+        badgeClass: "cancelled",
+        progressPct: 0,
+        conflictWarning: hasInAirAdsb
+          ? "⚠️ 官方狀態顯示取消，但公開雷達偵測到同呼號訊號，請務必以航空公司與機場櫃台最新公告為準。"
+          : ""
+      };
+    }
+
+    // 2. 已抵達 / 降落（排除「預計抵達／尚未抵達／NOT ARRIVED」等否定或預告字眼）
+    if (!isNegatedOrPlanned && /抵達|到達|已到|降落|ARRIVED|LANDED/.test(upper)) {
+      return {
+        badgeText: `🟣 ${s}`,
+        badgeClass: "arrived",
+        progressPct: 100,
+        conflictWarning: hasInAirAdsb
+          ? "⚠️ 官方看板顯示航班已抵達，但公開雷達仍有同呼號空中訊號（可能為後續航段或訊號延遲），請以機場現場看板為準。"
+          : ""
+      };
+    }
+
+    // 3a. 明確延誤 / 時間更改 / 轉降
+    if (
+      /延誤|時間更改|改時|晚分|延後|推遲|不準時|非準時|不準點|非準點|轉降|DIVERT|DELAY|TIME CHANGE|RESCHEDULE|LATE|NOT ON TIME/.test(
+        upper
+      )
+    ) {
+      return {
+        badgeText: `🟠 ${s}`,
+        badgeClass: "delayed",
+        progressPct: hasInAirAdsb ? (nowDate >= dep && nowDate <= arr ? elapsedPct : 35) : 5,
+        conflictWarning: hasInAirAdsb
+          ? "📡 空中雷達偵測到航機飛行中，惟官方狀態有延誤或異動提示，最新起降時間請一併參考機場看板。"
+          : ""
+      };
+    }
+
+    // 3b. 時間未定 / 狀態異常 / 不正常 / 登機門更改（與明確延誤分開標示，不誤判為綠燈準點）
+    if (
+      /未定|待定|待確認|不正常|非正常|異常|登機門更改|變更|CHANGE|TBD|PENDING|HOLD|ABNORMAL|IRREGULAR/.test(
+        upper
+      )
+    ) {
+      return {
+        badgeText: `🟡 ${s}`,
+        badgeClass: "pending",
+        progressPct: hasInAirAdsb ? (nowDate >= dep && nowDate <= arr ? elapsedPct : 35) : 5,
+        conflictWarning: hasInAirAdsb
+          ? "📡 空中雷達偵測到航機飛行中，惟官方狀態待確認或有異動提示，請留意機場最新公告。"
+          : ""
+      };
+    }
+
+    // 4. 實際起飛 / 已飛 / 離站（排除「尚未起飛／預計起飛／NOT DEPARTED」等字眼）
+    if (
+      !isNegatedOrPlanned &&
+      /出發|已飛|起飛|離站|離場|飛行中|DEPARTED|AIRBORNE|IN FLIGHT|EN ROUTE|TAKEOFF/.test(upper)
+    ) {
+      return {
+        badgeText: `✈️ ${s}`,
+        badgeClass: "airborne",
+        progressPct: nowDate >= dep ? elapsedPct : 35,
+        conflictWarning: ""
+      };
+    }
+
+    // 5. 登機中 / 最後召集（排除「未登機／尚未登機／NOT BOARDING」等否定字詞）
+    if (
+      !/尚未|未登機|未開放|未開始|暫緩|停止|\bNOT\b/.test(upper) &&
+      /登機|最後召集|催促|艙門|BOARDING|FINAL CALL|GATE OPEN|LAST CALL/.test(upper)
+    ) {
+      return {
+        badgeText: `🔵 ${s}`,
+        badgeClass: "boarding",
+        progressPct: 10,
+        conflictWarning: ""
+      };
+    }
+
+    // 6. 報到中 / 開放櫃台（排除否定字詞）
+    if (
+      !/尚未|未報到|未開放|未開始|\bNOT\b/.test(upper) &&
+      /報到|櫃台|櫃檯|CHECK-IN|CHECK IN/.test(upper)
+    ) {
+      return {
+        badgeText: `🔵 ${s}`,
+        badgeClass: "checkin",
+        progressPct: 5,
+        conflictWarning: ""
+      };
+    }
+
+    // 7. 明確準時 / 準點（嚴格排除「不正常／非準時／NOT ON TIME」等否定字詞）
+    if (!/不|非|未|\bNOT\b/.test(upper) && /準時|準點|正常|ON TIME|ONTIME/.test(upper)) {
+      if (hasInAirAdsb) {
+        return {
+          badgeText: `✈️ ${s}（飛行中）`,
+          badgeClass: "airborne",
+          progressPct: nowDate >= dep && nowDate <= arr ? elapsedPct : 55,
+          conflictWarning: ""
+        };
+      }
+      return {
+        badgeText: `🟢 ${s}`,
+        badgeClass: "ontime",
+        progressPct: 4,
+        conflictWarning: ""
+      };
+    }
+
+    // 8. 其他非空未知或預告狀態字串（如「尚未起飛」、「預計起飛」、「洽航空公司」）：以中性燈號原樣呈現，不誤標綠燈
+    if (s) {
+      return {
+        badgeText: `⚪ ${s}`,
+        badgeClass: "unknown",
+        progressPct: 0,
+        conflictWarning: ""
+      };
+    }
+
+    // 9. 官方狀態欄為空白時：若有即時 ADS-B 空中訊號則顯示飛行中，否則僅中性提示表定參考（絕不假裝已抵達 100%）
+    if (hasInAirAdsb) {
+      return {
+        badgeText: "✈️ 空中飛行中 IN AIR",
+        badgeClass: "airborne",
+        progressPct: nowDate >= dep && nowDate <= arr ? elapsedPct : 55,
+        conflictWarning: ""
+      };
+    }
+    if (!hasLiveOfficial) {
+      return {
+        badgeText: "⚪ 尚無即時連線（依表定時刻顯示）",
+        badgeClass: "scheduled",
+        progressPct: 0,
+        conflictWarning: ""
+      };
+    }
+    if (dep.getTime() - nowDate.getTime() <= 180 * 60000 && dep.getTime() > nowDate.getTime()) {
+      return {
+        badgeText: "🔵 表定報到時段（待機場更新狀態）",
+        badgeClass: "checkin",
+        progressPct: 5,
+        conflictWarning: ""
+      };
+    }
+    return {
+      badgeText: "⚪ 表定時刻（待機場公布即時狀態）",
+      badgeClass: "scheduled",
+      progressPct: 0,
+      conflictWarning: ""
+    };
+  }
+
+  // 解析桃園國際機場官方 a_flight_v4.txt CSV 內容，擷取 JX804 (出境 D) 與 JX801 (入境 A)
+  function parseTaoyuanFidsTxt(rawText, dateCtx) {
+    const results = {};
+    if (!rawText || typeof rawText !== "string") return results;
+
+    const lines = rawText.split(/\r?\n/);
+    const rowsByFlightCode = { JX804: [], JX801: [] };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const cols = line.split(",");
+      if (cols.length < 14) continue;
+
+      const terminal = (cols[0] || "").trim();
+      const direction = (cols[1] || "").trim().toUpperCase(); // D=出境, A=入境
+      const carrier = (cols[2] || "").trim().toUpperCase();
+      const flightNum = (cols[4] || "").trim().replace(/^0+/, "");
+
+      if (carrier !== "JX") continue;
+
+      const code = `JX${flightNum}`;
+      if (code === "JX804" && direction !== "D") continue;
+      if (code === "JX801" && direction !== "A") continue;
+      if (code !== "JX804" && code !== "JX801") continue;
+
+      const schedDateIso = (cols[6] || "").trim().replace(/\//g, "-");
+      const schedClock = extractClockHHMM(cols[7], "");
+      const estDateIso = (cols[8] || "").trim().replace(/\//g, "-");
+      const estClock = extractClockHHMM(cols[9], schedClock);
+      const gate = (cols[5] || "").trim();
+      const statusRaw = (cols[13] || "").trim();
+      const aircraft = (cols[14] || "").trim();
+      const baggage = cols.length > 18 ? (cols[18] || "").trim() : "";
+      const counter = cols.length > 19 ? (cols[19] || "").trim() : "";
+
+      rowsByFlightCode[code].push({
+        terminal: terminal ? `T${terminal} 第${terminal === "1" ? "一" : "二"}航廈` : "T1 第一航廈",
+        direction,
+        code,
+        gate,
+        schedDateIso,
+        schedClock,
+        estDateIso,
+        estClock,
+        statusRaw,
+        aircraft,
+        baggage,
+        counter
+      });
+    }
+
+    (DATA.tripInfo.flights || []).forEach((f) => {
+      const candidates = rowsByFlightCode[f.flightCode] || [];
+      if (candidates.length === 0) return;
+
+      // 優先嚴格比對行程航班當日 (2026-12-19 / 2026-12-26)
+      let matched = candidates.find((r) => r.schedDateIso === f.flightDate);
+      let isDemoSample = false;
+
+      // 若使用者透過 ?date=... 在非實際航班週預覽測試，取今日真實同班號即時資料作為畫面展示
+      if (!matched && dateCtx && dateCtx.isSimulated) {
+        matched = candidates[candidates.length - 1];
+        isDemoSample = true;
+      }
+
+      if (matched) {
+        results[f.id] = {
+          ...matched,
+          isDemoSample,
+          officialUpdatedAt: new Date(),
+          sourceName: "桃園國際機場官方即時航班 (FIDS)"
+        };
+      }
+    });
+
+    return results;
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 5500) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(
+        url,
+        controller ? { ...options, signal: controller.signal } : options
+      );
+      if (timer) clearTimeout(timer);
+      return resp;
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    }
+  }
+
+  // 建立航班 JSON 候選網址（優先並行讀取 GitHub Raw 最新提交檔以繞開 GITHUB_TOKEN 不觸發 GitHub Pages 重部署之限制，並保留同網域備援）
+  function buildFlightStatusJsonCandidates() {
+    const ts = Date.now();
+    const candidates = [];
+    try {
+      const host = String(window.location.hostname || "").toLowerCase();
+      const pathParts = String(window.location.pathname || "")
+        .split("/")
+        .filter((seg) => seg && !seg.endsWith(".html"));
+      if (host.endsWith(".github.io")) {
+        const owner = host.replace(/\.github\.io$/, "");
+        if (owner && pathParts.length >= 1) {
+          const repo = pathParts[0];
+          const subDir = pathParts.slice(1).join("/");
+          const relJson = subDir ? `${subDir}/flight-status.json` : "flight-status.json";
+          candidates.push({
+            url: `https://raw.githubusercontent.com/${owner}/${repo}/main/${relJson}?t=${ts}`,
+            isRaw: true
+          });
+        }
+      }
+    } catch (_) {
+      // ignore URL parse error
+    }
+
+    const defaultRaw = `https://raw.githubusercontent.com/leo20035/html/main/TravelTokyo2026/flight-status.json?t=${ts}`;
+    if (!candidates.some((c) => c.url.indexOf("raw.githubusercontent.com/leo20035/html/") !== -1)) {
+      candidates.push({ url: defaultRaw, isRaw: true });
+    }
+    candidates.push({ url: `./flight-status.json?t=${ts}`, isRaw: false });
+    return candidates;
+  }
+
+  async function fetchTaoyuanOfficialFids(dateCtx) {
+    // 1. 並行讀取 GitHub Raw 最新 main 分支 JSON 與同網域 ./flight-status.json，自動取 updatedAt 最新的一份
+    try {
+      const candidates = buildFlightStatusJsonCandidates();
+      const settled = await Promise.allSettled(
+        candidates.map(async (cand) => {
+          const resp = await fetchWithTimeout(cand.url, { cache: "no-store" }, 4000);
+          if (!resp.ok) return null;
+          const json = await resp.json();
+          if (!json || !json.updatedAt || !json.flights) return null;
+          const tsMs = new Date(json.updatedAt).getTime();
+          if (isNaN(tsMs)) return null;
+          return { json, tsMs, isRaw: cand.isRaw };
+        })
+      );
+
+      const validPayloads = settled
+        .filter((r) => r.status === "fulfilled" && r.value)
+        .map((r) => r.value)
+        .sort((a, b) => b.tsMs - a.tsMs);
+
+      if (validPayloads.length > 0) {
+        const best = validPayloads[0];
+        const json = best.json;
+        const officialUpdatedAt = new Date(best.tsMs);
+        const ageMinutes = (Date.now() - best.tsMs) / 60000;
+
+        if (ageMinutes >= -5 && ageMinutes <= 120) {
+          const parsed = {};
+          (DATA.tripInfo.flights || []).forEach((f) => {
+            const rec = json.flights[f.flightCode];
+            if (rec && (rec.schedDateIso === f.flightDate || (dateCtx && dateCtx.isSimulated))) {
+              parsed[f.id] = {
+                ...rec,
+                officialUpdatedAt,
+                isDemoSample: rec.schedDateIso !== f.flightDate,
+                sourceName: best.isRaw
+                  ? "桃園機場官方資料 (GitHub Raw 即時同步)"
+                  : "桃園機場官方資料 (GitHub 同步)"
+              };
+            }
+          });
+          if (Object.keys(parsed).length > 0) {
+            return parsed;
+          }
+          // 若 GitHub Actions 近期已正常同步但機場尚未發布目標航班日資料，避免重複呼叫第三方代理
+          if (json.syncedFromOfficial && !(dateCtx && dateCtx.isSimulated)) {
+            return parsed;
+          }
+        }
+      }
+    } catch (_) {
+      // ignore if flight-status.json not generated yet
+    }
+
+    // 2. 前端直接抓取桃園國際機場官方 Open Data (a_flight_v4.txt，Big5 編碼解碼)
+    const tpeUrl = `https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt?t=${Date.now()}`;
+    const endpoints = [
+      tpeUrl,
+      `https://api.allorigins.win/raw?url=${encodeURIComponent(tpeUrl)}`,
+      `https://corsproxy.io/?${encodeURIComponent("https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt")}`
+    ];
+
+    for (let i = 0; i < endpoints.length; i++) {
+      try {
+        const resp = await fetchWithTimeout(endpoints[i], {}, 5500);
+        if (!resp.ok) continue;
+        const buf = await resp.arrayBuffer();
+        let decoded = "";
+        try {
+          decoded = new TextDecoder("big5").decode(buf);
+        } catch (_) {
+          decoded = new TextDecoder("utf-8").decode(buf);
+        }
+        if (decoded && decoded.includes("JX")) {
+          return parseTaoyuanFidsTxt(decoded, dateCtx);
+        }
+      } catch (_) {
+        // try next endpoint
+      }
+    }
+
+    return {};
+  }
+
+  // 僅於「實際搭機日且接近表定起降時段（起飛前 2 小時至抵達後 8 小時）」才啟用即時 ADS-B 空中雷達，
+  // 避免前一日／後一日同班號日常航班造成誤判「空中飛行中」
+  function isFlightInLiveRadarWindow(flight, dateCtx) {
+    if (!flight || (dateCtx && dateCtx.isSimulated)) return false;
+    const depMs = new Date(flight.depIso).getTime();
+    const arrMs = new Date(flight.arrIso).getTime();
+    if (isNaN(depMs) || isNaN(arrMs)) return false;
+    const nowMs = Date.now();
+    return nowMs >= depMs - 2 * 3600000 && nowMs <= arrMs + 8 * 3600000;
+  }
+
+  async function fetchOpenSkyAirborneMap(eligibleFlights) {
+    const mapRes = {};
+    if (!Array.isArray(eligibleFlights) || eligibleFlights.length === 0) {
+      return mapRes;
+    }
+    try {
+      const url = "https://opensky-network.org/api/states/all?lamin=22&lomin=119&lamax=38&lomax=143";
+      const resp = await fetchWithTimeout(url, {}, 5000);
+      if (!resp.ok) return mapRes;
+      const json = await resp.json();
+      const states = Array.isArray(json.states) ? json.states : [];
+
+      eligibleFlights.forEach((f) => {
+        if (!f.icaoCallsign) return;
+        const target = f.icaoCallsign.toUpperCase();
+        const s = states.find(
+          (row) => row && typeof row[1] === "string" && row[1].trim().toUpperCase() === target
+        );
+        if (s) {
+          mapRes[f.id] = {
+            inAir: !s[8],
+            onGround: Boolean(s[8]),
+            lng: s[5],
+            lat: s[6],
+            altitudeM: s[7] != null ? Math.round(s[7]) : null,
+            speedKmh: s[9] != null ? Math.round(s[9] * 3.6) : null
+          };
+        }
+      });
+    } catch (_) {
+      // ignore network error
+    }
+    return mapRes;
+  }
+
+  async function refreshAllLiveFlightStatuses() {
+    const dateCtx = getCurrentDateContext();
+    const activeFlights = (DATA.tripInfo.flights || []).filter(
+      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
+    );
+    if (activeFlights.length === 0 || state.flightFetchInFlight) {
+      renderSidebarLiveFlightBanner();
+      return;
+    }
+
+    state.flightFetchInFlight = true;
+    activeFlights.forEach((f) => {
+      if (!state.liveFlightData[f.id]) {
+        state.liveFlightData[f.id] = { loading: true };
+      } else {
+        state.liveFlightData[f.id].loading = true;
+      }
+    });
+    renderSidebarLiveFlightBanner();
+
+    const radarEligibleFlights = activeFlights.filter((f) =>
+      isFlightInLiveRadarWindow(f, dateCtx)
+    );
+    const [fidsById, adsbById] = await Promise.all([
+      fetchTaoyuanOfficialFids(dateCtx),
+      fetchOpenSkyAirborneMap(radarEligibleFlights)
+    ]);
+
+    const now = new Date();
+    activeFlights.forEach((f) => {
+      const fids = fidsById[f.id] || null;
+      const adsb = adsbById[f.id] || null;
+      const schedDepDefault = extractClockHHMM(f.depTime, "--:--");
+      const schedArrDefault = extractClockHHMM(f.arrTime, "--:--");
+
+      let schedDepClock = schedDepDefault;
+      let estDepClock = schedDepDefault;
+      let schedArrClock = schedArrDefault;
+      let estArrClock = schedArrDefault;
+      let terminal = f.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2";
+      let gate = "待公布";
+      let counterOrBaggageLabel = f.depAirportCode === "TPE" ? "報到櫃台" : "抵達轉盤";
+      let counterOrBaggageVal = f.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布";
+      let aircraft = "星宇客機";
+      let rawStatusText = "";
+      let sourceName = "表定時刻自動推算（待機場公布即時異動）";
+      let isDemoSample = false;
+
+      if (fids) {
+        sourceName = fids.sourceName;
+        isDemoSample = Boolean(fids.isDemoSample);
+        rawStatusText = fids.statusRaw || "";
+        if (fids.aircraft) aircraft = fids.aircraft;
+        if (fids.gate) gate = fids.gate;
+
+        if (f.depAirportCode === "TPE") {
+          // 去程 JX804 (桃園出境)
+          terminal = fids.terminal || terminal;
+          schedDepClock = fids.schedClock || schedDepDefault;
+          estDepClock = fids.estClock || schedDepClock;
+          counterOrBaggageLabel = "桃園報到櫃台";
+          counterOrBaggageVal = fids.counter ? `${fids.counter} 櫃台` : "5 號櫃台";
+        } else {
+          // 回程 JX801 (成田起飛 -> 桃園入境)
+          terminal = `成田 T2 ➔ 桃機 ${fids.terminal ? fids.terminal.split(" ")[0] : "T1"}`;
+          schedArrClock = fids.schedClock || schedArrDefault;
+          estArrClock = fids.estClock || schedArrClock;
+          counterOrBaggageLabel = "桃機行李轉盤";
+          counterOrBaggageVal = fids.baggage ? `${fids.baggage} 號轉盤` : "待公布";
+        }
+      }
+
+      if (adsb && adsb.inAir && !fids) {
+        sourceName = "公開空域 ADS-B 即時航跡";
+      }
+
+      const hasLiveOfficial = Boolean(fids && !fids.isDemoSample);
+      const classified = classifyFlightStatus(
+        rawStatusText,
+        f,
+        dateCtx.now,
+        adsb,
+        hasLiveOfficial
+      );
+
+      state.liveFlightData[f.id] = {
+        loading: false,
+        fetchedAt: now,
+        officialUpdatedAt: fids && fids.officialUpdatedAt ? fids.officialUpdatedAt : null,
+        hasLiveOfficial,
+        sourceName,
+        isDemoSample,
+        badgeText: classified.badgeText,
+        badgeClass: classified.badgeClass,
+        progressPct: classified.progressPct,
+        conflictWarning: classified.conflictWarning || "",
+        terminal,
+        gate,
+        counterOrBaggageLabel,
+        counterOrBaggageVal,
+        aircraft,
+        schedDepClock,
+        estDepClock,
+        schedArrClock,
+        estArrClock,
+        adsb
+      };
+    });
+
+    state.flightFetchInFlight = false;
+
+    // 同步更新畫面上所有可見的航班看板（左側主畫面看板、已開啟的航班彈窗、已開啟的機場資訊卡）
+    renderSidebarLiveFlightBanner();
+    const modal = document.getElementById("tripInfoModal");
+    if (modal && !modal.classList.contains("hidden")) {
+      renderTripInfoModal();
+    }
+    if (state.selectedPlaceId) {
+      const sel = placeById.get(state.selectedPlaceId);
+      if (sel && sel.category === "airport") {
+        renderDetailCard(sel);
+      }
+    }
+  }
+
+  function buildOnScreenFidsBoardHtml(flight, win, dateCtx) {
+    const live = state.liveFlightData[flight.id];
+    const schedDepDefault = extractClockHHMM(flight.depTime, "--:--");
+    const schedArrDefault = extractClockHHMM(flight.arrTime, "--:--");
+
+    const badgeClass = live && live.badgeClass ? live.badgeClass : "scheduled";
+    const badgeText =
+      live && !live.loading && live.badgeText
+        ? live.badgeText
+        : live && live.loading
+        ? "🔄 讀取即時狀態中..."
+        : "🟢 準備載入狀態";
+
+    const estDep = (live && live.estDepClock) || schedDepDefault;
+    const schedDep = (live && live.schedDepClock) || schedDepDefault;
+    const estArr = (live && live.estArrClock) || schedArrDefault;
+    const schedArr = (live && live.schedArrClock) || schedArrDefault;
+    const depChanged = estDep !== schedDep;
+    const arrChanged = estArr !== schedArr;
+    const pct = live && typeof live.progressPct === "number" ? live.progressPct : 0;
+
+    const terminal = (live && live.terminal) || (flight.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2");
+    const gate = (live && live.gate) || "待公布";
+    const cbLabel =
+      (live && live.counterOrBaggageLabel) || (flight.depAirportCode === "TPE" ? "報到櫃台" : "行李轉盤");
+    const cbVal =
+      (live && live.counterOrBaggageVal) || (flight.depAirportCode === "TPE" ? "5 號櫃台" : "待公布");
+    const aircraft = (live && live.aircraft) || "星宇客機";
+
+    const phaseDesc = describeFlightSchedulePhase(flight, dateCtx.now);
+    let telemetryLine = escapeHtml(phaseDesc);
+    if (live && live.adsb && live.adsb.inAir) {
+      telemetryLine = `📡 <strong>空中即時雷達 (${escapeHtml(flight.icaoCallsign)})：</strong>✈️ 飛行中${
+        live.adsb.altitudeM != null ? `｜高度 ${live.adsb.altitudeM.toLocaleString()} m` : ""
+      }${live.adsb.speedKmh != null ? `｜地速 ${live.adsb.speedKmh} km/h` : ""}`;
+    } else if (live && live.isDemoSample) {
+      telemetryLine = `🧪 <strong>日期預覽模式：</strong>因尚未到達 ${escapeHtml(
+        flight.flightDate
+      )}，目前畫面示範顯示今日桃園機場真實 <strong>${escapeHtml(flight.flightCode)}</strong> 即時看板資料。`;
+    }
+
+    const dataAgeMin =
+      live && live.officialUpdatedAt instanceof Date && !isNaN(live.officialUpdatedAt.getTime())
+        ? Math.max(0, Math.round((Date.now() - live.officialUpdatedAt.getTime()) / 60000))
+        : null;
+
+    let staleOrConflictHtml = "";
+    if (live && live.conflictWarning) {
+      staleOrConflictHtml = `<div class="fids-stale-warn">${escapeHtml(live.conflictWarning)}</div>`;
+    } else if (dataAgeMin != null && dataAgeMin > 30 && !live.isDemoSample) {
+      staleOrConflictHtml = `<div class="fids-stale-warn">⚠️ 官方航班資料距上次同步已 ${dataAgeMin} 分鐘，最新登機門、起降與轉盤請以機場現場看板或星宇官網為準。</div>`;
+    }
+
+    let updatedStr = "正在連線取得機場即時航班動態...";
+    if (live && live.fetchedAt) {
+      if (dataAgeMin != null && live.officialUpdatedAt) {
+        const ageTag = dataAgeMin <= 1 ? "1 分鐘內" : `${dataAgeMin} 分鐘前`;
+        updatedStr = `${escapeHtml(live.sourceName)}｜官方同步 ${formatTimeHHMMSS(
+          live.officialUpdatedAt
+        )}（${ageTag}）・網頁讀取 ${formatTimeHHMMSS(live.fetchedAt)}`;
+      } else {
+        updatedStr = `${escapeHtml(live.sourceName)}｜網頁檢查 ${formatTimeHHMMSS(live.fetchedAt)}`;
+      }
+    }
+
+    const googleUrl = getGoogleFlightStatusUrl(flight);
+    const starluxUrl = "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status";
+    const airportUrl =
+      flight.depAirportCode === "TPE"
+        ? "https://www.taoyuan-airport.com/flight_depart"
+        : "https://www.taoyuan-airport.com/flight_arrival";
+
+    return `
+      <div class="fids-board">
+        <div class="fids-topbar">
+          <div class="fids-flight-id">
+            <span>✈️ ${escapeHtml(flight.flightCode)}</span>
+            <span class="fids-window-tag">${escapeHtml(win.label)}</span>
+          </div>
+          <span class="fids-status-badge ${escapeHtml(badgeClass)}">${escapeHtml(badgeText)}</span>
+        </div>
+
+        <div class="fids-body">
+          <div class="fids-route-row">
+            <div class="fids-airport-col">
+              <div class="fids-iata">${escapeHtml(flight.depAirportCode)}</div>
+              <div class="fids-city">${flight.depAirportCode === "TPE" ? "台北桃園" : "東京成田"}</div>
+              <div class="fids-time-main ${depChanged ? "changed" : ""}">預計 ${escapeHtml(estDep)}</div>
+              <div class="fids-time-sched">表訂 ${escapeHtml(schedDep)}</div>
+            </div>
+
+            <div class="fids-progress-mid">
+              <span class="fids-plane-icon">✈</span>
+              <div class="fids-progress-track">
+                <div class="fids-progress-fill" style="width:${pct}%;"></div>
+              </div>
+              <span style="font-size:10px;color:#94a3b8;">${escapeHtml(flight.duration)}</span>
+            </div>
+
+            <div class="fids-airport-col right">
+              <div class="fids-iata">${escapeHtml(flight.arrAirportCode)}</div>
+              <div class="fids-city">${flight.arrAirportCode === "NRT" ? "東京成田" : "台北桃園"}</div>
+              <div class="fids-time-main ${arrChanged ? "changed" : ""}">預計 ${escapeHtml(estArr)}</div>
+              <div class="fids-time-sched">表訂 ${escapeHtml(schedArr)}</div>
+            </div>
+          </div>
+
+          <div class="fids-grid">
+            <div class="fids-cell">
+              <span class="fids-cell-label">航廈</span>
+              <span class="fids-cell-val" title="${escapeHtml(terminal)}">${escapeHtml(terminal)}</span>
+            </div>
+            <div class="fids-cell">
+              <span class="fids-cell-label">登機門 / 機門</span>
+              <span class="fids-cell-val">${escapeHtml(gate)}</span>
+            </div>
+            <div class="fids-cell">
+              <span class="fids-cell-label">${escapeHtml(cbLabel)}</span>
+              <span class="fids-cell-val" title="${escapeHtml(cbVal)}">${escapeHtml(cbVal)}</span>
+            </div>
+            <div class="fids-cell">
+              <span class="fids-cell-label">機型</span>
+              <span class="fids-cell-val" title="${escapeHtml(aircraft)}">${escapeHtml(aircraft)}</span>
+            </div>
+          </div>
+
+          ${staleOrConflictHtml}
+          <div class="fids-telemetry-bar">${telemetryLine}</div>
+
+          <div class="fids-fallback-links">
+            <span style="font-size:10.5px;color:#94a3b8;">備用外部核對連結：</span>
+            <a class="fids-backup-link google" href="${googleUrl}" target="_blank" rel="noopener noreferrer">
+              🔍 Google 航班狀態
+            </a>
+            <a class="fids-backup-link" href="${starluxUrl}" target="_blank" rel="noopener noreferrer">
+              ✈️ 星宇官網
+            </a>
+            <a class="fids-backup-link" href="${airportUrl}" target="_blank" rel="noopener noreferrer">
+              🏢 桃機看板
+            </a>
+          </div>
+
+          <div class="fids-footer">
+            <span>📡 ${updatedStr}</span>
+            <button type="button" class="fids-refresh-btn" data-refresh-fids="1">🔄 立即更新</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindFidsBoardActions(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-refresh-fids]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        refreshAllLiveFlightStatuses();
+      });
+    });
+  }
+
+  function renderSidebarLiveFlightBanner() {
+    const banner = document.getElementById("sidebarLiveFlightBanner");
+    if (!banner) return;
+
+    const dateCtx = getCurrentDateContext();
+    const activeFlights = (DATA.tripInfo.flights || []).filter(
+      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
+    );
+
+    if (activeFlights.length === 0) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+      return;
+    }
+
+    banner.classList.remove("hidden");
+
+    if (state.bannerCollapsed) {
+      const codes = activeFlights.map((f) => f.flightCode).join(" / ");
+      banner.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;background:#0f172a;color:#fff;padding:7px 12px;border-radius:10px;">
+          <span style="font-size:12px;font-weight:700;"><span class="header-live-dot"></span> ✈️ ${escapeHtml(codes)} 即時航班狀態看板</span>
+          <button type="button" class="fids-refresh-btn" id="expandFlightBannerBtn">▼ 展開看板</button>
+        </div>
+      `;
+      document.getElementById("expandFlightBannerBtn").addEventListener("click", () => {
+        state.bannerCollapsed = false;
+        renderSidebarLiveFlightBanner();
+      });
+      return;
+    }
+
+    const boardsHtml = activeFlights
+      .map((f) => {
+        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+        return buildOnScreenFidsBoardHtml(f, win, dateCtx);
+      })
+      .join("");
+
+    banner.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;padding:0 2px;">
+        <span style="font-size:11.5px;font-weight:800;color:#1e3a8a;">📡 即時航班動態（每 60 秒自動刷新）</span>
+        <button type="button" class="fit-btn" id="collapseFlightBannerBtn">▲ 收合看板</button>
+      </div>
+      ${boardsHtml}
+    `;
+
+    document.getElementById("collapseFlightBannerBtn").addEventListener("click", () => {
+      state.bannerCollapsed = true;
+      renderSidebarLiveFlightBanner();
+    });
+    bindFidsBoardActions(banner);
+  }
+
+  // ==================== Password-Protected Leader Info (SHA-256 Keystream + MAC) ====================
+  const SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
+  function rotr32(x, n) {
+    return (x >>> n) | (x << (32 - n));
+  }
+
+  function sha256Bytes(msgBytes) {
+    const len = msgBytes.length;
+    const bitLenHi = Math.floor((len * 8) / 0x100000000);
+    const bitLenLo = (len * 8) >>> 0;
+    const padLen = (len + 9 + 63) & ~63;
+    const buf = new Uint8Array(padLen);
+    buf.set(msgBytes, 0);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, bitLenHi, false);
+    dv.setUint32(padLen - 4, bitLenLo, false);
+
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+    const w = new Int32Array(64);
+
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) {
+        w[i] = dv.getInt32(off + i * 4, false);
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let a = h0;
+      let b = h1;
+      let c = h2;
+      let d = h3;
+      let e = h4;
+      let f = h5;
+      let g = h6;
+      let h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
+        const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) | 0;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) | 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) | 0;
+      }
+      h0 = (h0 + a) | 0;
+      h1 = (h1 + b) | 0;
+      h2 = (h2 + c) | 0;
+      h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0;
+      h5 = (h5 + f) | 0;
+      h6 = (h6 + g) | 0;
+      h7 = (h7 + h) | 0;
+    }
+
+    const out = new Uint8Array(32);
+    const outDv = new DataView(out.buffer);
+    outDv.setInt32(0, h0, false);
+    outDv.setInt32(4, h1, false);
+    outDv.setInt32(8, h2, false);
+    outDv.setInt32(12, h3, false);
+    outDv.setInt32(16, h4, false);
+    outDv.setInt32(20, h5, false);
+    outDv.setInt32(24, h6, false);
+    outDv.setInt32(28, h7, false);
+    return out;
+  }
+
+  function utf8ToBytes(str) {
+    return new TextEncoder().encode(String(str));
+  }
+
+  function concatByteArrays(arrays) {
+    let total = 0;
+    for (let i = 0; i < arrays.length; i++) total += arrays[i].length;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (let i = 0; i < arrays.length; i++) {
+      out.set(arrays[i], pos);
+      pos += arrays[i].length;
+    }
+    return out;
+  }
+
+  function bytesToHexStr(bytes) {
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+
+  function hexStrToBytes(hex) {
+    const clean = String(hex || "").trim();
+    const out = new Uint8Array(Math.floor(clean.length / 2));
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  function unlockProtectedLeaderInfo(rawPassword, protectedPayload) {
+    if (!protectedPayload || !protectedPayload.saltHex || !protectedPayload.cipherHex || !protectedPayload.tagHex) {
+      return null;
+    }
+    const pwd = String(rawPassword || "").trim();
+    if (!pwd) return null;
+
+    try {
+      const saltHex = protectedPayload.saltHex;
+      const saltBytes = utf8ToBytes(saltHex);
+      let dk = sha256Bytes(utf8ToBytes(`${saltHex}:${pwd}`));
+      for (let r = 0; r < 4096; r++) {
+        dk = sha256Bytes(concatByteArrays([dk, saltBytes]));
+      }
+
+      const cipherBytes = hexStrToBytes(protectedPayload.cipherHex);
+      const macTagHex = bytesToHexStr(
+        sha256Bytes(concatByteArrays([dk, utf8ToBytes(":mac:"), cipherBytes]))
+      );
+      if (macTagHex !== String(protectedPayload.tagHex).toLowerCase()) {
+        return null;
+      }
+
+      const plainBytes = new Uint8Array(cipherBytes.length);
+      const numBlocks = Math.ceil(cipherBytes.length / 32);
+      for (let b = 0; b < numBlocks; b++) {
+        const ks = sha256Bytes(concatByteArrays([dk, utf8ToBytes(`:enc:${b}`)]));
+        for (let j = 0; j < 32; j++) {
+          const idx = b * 32 + j;
+          if (idx >= cipherBytes.length) break;
+          plainBytes[idx] = cipherBytes[idx] ^ ks[j];
+        }
+      }
+
+      const jsonText = new TextDecoder("utf-8").decode(plainBytes);
+      const parsed = JSON.parse(jsonText);
+      if (parsed && parsed.name && parsed.twPhone && parsed.jpPhone) {
+        return parsed;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function buildLeaderContactInnerHtml(info) {
+    const leaderCfg = (info && info.leader) || {};
+    const unlocked = state.leaderUnlockedData;
+    const isUnlocked = Boolean(unlocked);
+
+    const eyeOpenSvg = `<svg class="leader-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+    const eyeOffSvg = `<svg class="leader-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+
+    const headerHtml = `
+      <div class="leader-card-header">
+        <h3>👤 領隊與緊急聯絡資訊</h3>
+        <button
+          type="button"
+          id="toggleLeaderVisibilityBtn"
+          class="leader-eye-btn ${isUnlocked ? "unlocked" : ""}"
+          title="${isUnlocked ? "隱藏領隊姓名與電話" : "點選眼睛圖示輸入密碼顯示領隊姓名與電話"}"
+          aria-label="${isUnlocked ? "隱藏領隊姓名與電話" : "點選眼睛圖示輸入密碼顯示領隊姓名與電話"}"
+        >
+          ${isUnlocked ? eyeOffSvg : eyeOpenSvg}
+          <span>${isUnlocked ? "隱藏" : "顯示"}</span>
+        </button>
+      </div>
+    `;
+
+    if (isUnlocked) {
+      return `
+        ${headerHtml}
+        <div><strong>領隊姓名：</strong>${escapeHtml(unlocked.name)}</div>
+        <div><strong>台灣電話：</strong><a href="tel:${escapeHtml(unlocked.twPhone)}">${escapeHtml(
+        unlocked.twPhoneDisplay
+      )}</a></div>
+        <div><strong>日本電話：</strong><a href="tel:${escapeHtml(unlocked.jpPhone)}">${escapeHtml(
+        unlocked.jpPhoneDisplay
+      )}</a></div>
+      `;
+    }
+
+    const maskedName = leaderCfg.maskedName || "● ● ●（點選右上眼睛輸入密碼顯示）";
+    const maskedTw = leaderCfg.maskedTwPhone || "09●●-●●●-●●●";
+    const maskedJp = leaderCfg.maskedJpPhone || "+81 080-●●●●-●●●●";
+
+    const promptHtml = state.leaderPromptOpen
+      ? `
+        <form id="leaderUnlockForm" class="leader-unlock-box" autocomplete="off">
+          <div class="leader-unlock-row">
+            <input
+              type="password"
+              id="leaderPasswordInput"
+              class="leader-pwd-input"
+              placeholder="請輸入密碼顯示領隊資訊"
+              autocapitalize="none"
+              autocomplete="off"
+              autocorrect="off"
+              spellcheck="false"
+            />
+            <button type="submit" class="leader-pwd-submit-btn">確認</button>
+            <button type="button" id="cancelLeaderPwdBtn" class="leader-pwd-cancel-btn">取消</button>
+          </div>
+          ${
+            state.leaderPwdError
+              ? `<div class="leader-pwd-error" role="alert">${escapeHtml(state.leaderPwdError)}</div>`
+              : ""
+          }
+        </form>
+      `
+      : "";
+
+    return `
+      ${headerHtml}
+      <div><strong>領隊姓名：</strong><span class="leader-masked-val">${escapeHtml(maskedName)}</span></div>
+      <div><strong>台灣電話：</strong><span class="leader-masked-val">${escapeHtml(maskedTw)}</span></div>
+      <div><strong>日本電話：</strong><span class="leader-masked-val">${escapeHtml(maskedJp)}</span></div>
+      ${promptHtml}
+    `;
+  }
+
+  function renderLeaderCardInModal(options = {}) {
+    const cardEl = document.getElementById("leaderContactCard");
+    if (!cardEl) return;
+    cardEl.innerHTML = buildLeaderContactInnerHtml(DATA.tripInfo);
+    bindLeaderCardActions(cardEl, options);
+  }
+
+  function bindLeaderCardActions(cardEl, options = {}) {
+    if (!cardEl) return;
+    const toggleBtn = cardEl.querySelector("#toggleLeaderVisibilityBtn");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        if (state.leaderUnlockedData) {
+          state.leaderUnlockedData = null;
+          state.leaderPromptOpen = false;
+          state.leaderPwdError = "";
+          renderLeaderCardInModal();
+        } else {
+          state.leaderPromptOpen = !state.leaderPromptOpen;
+          state.leaderPwdError = "";
+          renderLeaderCardInModal({ focusInput: state.leaderPromptOpen });
+        }
+      });
+    }
+
+    const cancelBtn = cardEl.querySelector("#cancelLeaderPwdBtn");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", () => {
+        state.leaderPromptOpen = false;
+        state.leaderPwdError = "";
+        renderLeaderCardInModal();
+      });
+    }
+
+    const formEl = cardEl.querySelector("#leaderUnlockForm");
+    const inputEl = cardEl.querySelector("#leaderPasswordInput");
+    if (formEl && inputEl) {
+      formEl.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const payload = DATA.tripInfo && DATA.tripInfo.leader && DATA.tripInfo.leader.protectedPayload;
+        const unlocked = unlockProtectedLeaderInfo(inputEl.value, payload);
+        if (unlocked) {
+          state.leaderUnlockedData = unlocked;
+          state.leaderPromptOpen = false;
+          state.leaderPwdError = "";
+          renderLeaderCardInModal();
+        } else {
+          state.leaderPwdError = "❌ 密碼錯誤，請重新輸入";
+          renderLeaderCardInModal({ focusInput: true });
+        }
+      });
+
+      if (options.draftValue != null) {
+        inputEl.value = options.draftValue;
+      }
+      if (options.focusInput) {
+        setTimeout(() => {
+          inputEl.focus();
+          inputEl.select();
+        }, 20);
+      }
+    }
+  }
+
+  // ==================== Trip Info Modal ====================
+  function updateHeaderFlightBadge() {
+    const dateCtx = getCurrentDateContext();
+    const anyFlightLive = (DATA.tripInfo.flights || []).some(
+      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
+    );
+    const btn = document.getElementById("openTripInfoBtn");
+    if (btn) {
+      btn.innerHTML = anyFlightLive
+        ? `<span class="header-live-dot"></span> ✈️ 航班動態＆領隊`
+        : `📋 航班＆領隊`;
+    }
+  }
+
+  function renderTripInfoModal() {
+    const info = DATA.tripInfo;
+    const body = document.getElementById("tripModalBody");
+    const dateCtx = getCurrentDateContext();
+
+    // 若使用者正打開密碼輸入框且背景每 60 秒自動刷新航班看板，保留已輸入的密碼草稿與焦點狀態
+    const prevInputEl = document.getElementById("leaderPasswordInput");
+    const hadInputFocus = Boolean(prevInputEl && document.activeElement === prevInputEl);
+    const prevDraftPwd = prevInputEl ? prevInputEl.value : null;
+
+    const flightsHtml = info.flights
+      .map((f) => {
+        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+
+        let liveStatusSection = "";
+        if (win.active) {
+          liveStatusSection = buildOnScreenFidsBoardHtml(f, win, dateCtx);
+        } else {
+          const winRange = Array.isArray(f.statusWindow)
+            ? `${f.statusWindow[0]} ～ ${f.statusWindow[f.statusWindow.length - 1]}`
+            : f.flightDate;
+          const googleUrl = getGoogleFlightStatusUrl(f);
+          liveStatusSection = `
+            <div class="flight-inactive-note">
+              ⏳ 畫面即時航班狀態看板將於<strong>航班前一天、當天、後一天（${escapeHtml(
+                winRange
+              )}）</strong>自動開啟顯示。<br/>
+              <a href="${googleUrl}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:none;">
+                🔍 備用：前往 Google 查看 ${escapeHtml(f.flightCode)} 航班資訊 ➔
+              </a>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="flight-row-card">
+            <div>
+              <span class="badge badge-airport">${escapeHtml(f.type)}</span>
+              <strong>${escapeHtml(f.flightNo)}</strong>（飛行時間 ${escapeHtml(f.duration)}）
+            </div>
+            <div>🛫 起飛：${escapeHtml(f.depTime)} — ${escapeHtml(f.depAirport)}</div>
+            <div>🛬 抵達：${escapeHtml(f.arrTime)} — ${escapeHtml(f.arrAirport)}</div>
+            ${liveStatusSection}
+          </div>
+        `;
+      })
+      .join("");
+
+    const initialOfficialUrl = buildOfficialLionTravelUrl(new Date());
+
+    body.innerHTML = `
+      <div class="info-card official-link-card">
+        <h3>📘 官方說明會與完整行程資訊</h3>
+        <div style="font-size:12.5px;color:#334155;">
+          點選下方按鈕將自動帶入當下最新 24 小時制時間戳記，開啟雄獅旅遊官方線上說明會與行程表：
+        </div>
+        <a
+          id="officialItineraryLink"
+          class="official-itinerary-btn"
+          href="${escapeHtml(initialOfficialUrl)}"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          🔗 開啟官方行程資訊（即時最新連結）
+        </a>
+        <div id="officialLinkPreview" style="font-size:11px;color:#64748b;margin-top:6px;word-break:break-all;">
+          連結格式：https://www.liontravel.com/html/meet/26/26jtd19jxs.htm?[點選當下24小時制時間]
+        </div>
+      </div>
+
+      <div class="info-card" id="leaderContactCard">
+        ${buildLeaderContactInnerHtml(info)}
+      </div>
+
+      <div class="info-card">
+        <h3>🚩 出發集合資訊</h3>
+        <div><strong>集合時間：</strong>${escapeHtml(info.meetup.time)}</div>
+        <div><strong>集合地點：</strong>${escapeHtml(info.meetup.location)}</div>
+        <div><strong>送機電話：</strong>${escapeHtml(info.meetup.escortTel)}</div>
+      </div>
+
+      <div class="info-card">
+        <h3>✈️ 航班參考（星宇航空）</h3>
+        ${flightsHtml}
+      </div>
+
+      <div class="info-card">
+        <h3>♨️ 日本泡溫泉貼心須知</h3>
+        <ul style="padding-left:18px;">
+          <li>入池前請先在座位淋浴區將身體洗淨，全裸入湯（毛巾請勿浸入溫泉池內）。</li>
+          <li>空腹、剛用完餐或飲酒後請勿立即泡湯；單次浸泡建議以 15 分鐘內為宜。</li>
+          <li>有刺青／紋身者依日本大眾浴場規定通常無法進入大浴場。</li>
+          <li>自 2026/4/8 起民航局規定每人限隨身攜帶最多 2 顆行動電源（禁止託運），且航程中全程禁止使用與充電。</li>
+        </ul>
+      </div>
+    `;
+
+    // 綁定官方行程連結：在點選當下即時計算 24 小時制 YYYYMMDDHHmmssfff 時間戳記
+    const officialLinkEl = document.getElementById("officialItineraryLink");
+    const previewEl = document.getElementById("officialLinkPreview");
+    if (officialLinkEl) {
+      const refreshOfficialHref = () => {
+        const dynamicUrl = buildOfficialLionTravelUrl(new Date());
+        officialLinkEl.href = dynamicUrl;
+        if (previewEl) {
+          previewEl.textContent = `已更新點選時間連結：${dynamicUrl}`;
+        }
+      };
+      officialLinkEl.addEventListener("pointerdown", refreshOfficialHref);
+      officialLinkEl.addEventListener("mousedown", refreshOfficialHref);
+      officialLinkEl.addEventListener("touchstart", refreshOfficialHref, { passive: true });
+      officialLinkEl.addEventListener("focus", refreshOfficialHref);
+      officialLinkEl.addEventListener("contextmenu", refreshOfficialHref);
+      officialLinkEl.addEventListener("click", refreshOfficialHref);
+    }
+
+    bindLeaderCardActions(document.getElementById("leaderContactCard"), {
+      draftValue: prevDraftPwd,
+      focusInput: hadInputFocus
+    });
+    bindFidsBoardActions(body);
+  }
+
+  // ==================== Event Bindings ====================
+  function bindEvents() {
+    // Quick jump dropdown
+    document.getElementById("quickJumpSelect").addEventListener("change", (e) => {
+      const placeId = e.target.value;
+      if (placeId) {
+        selectPlace(placeId, { fly: true });
+      }
+    });
+
+    // Map filter sync checkbox
+    document.getElementById("syncMapCheckbox").addEventListener("change", (e) => {
+      state.syncMapFilter = e.target.checked;
+      refreshMapMarkers();
+    });
+
+    // Fit current day / Japan bounds
+    document.getElementById("fitDayBoundsBtn").addEventListener("click", () => {
+      fitVisibleJapanBounds();
+    });
+
+    document.getElementById("japanOverviewBtn").addEventListener("click", () => {
+      fitVisibleJapanBounds();
+    });
+
+    // 點選頂端「定位中」狀態膠囊立即即時更新目前位置（不強制拉走地圖視角，除非已開啟視角跟隨）
+    document.getElementById("gpsStatusPill").addEventListener("click", () => {
+      triggerImmediateLocationRefresh(false);
+    });
+
+    // Locate me now & fly to user position
+    const handleLocateMeClick = () => {
+      if (state.userLocation && state.trackingEnabled) {
+        const flyToken = ++state.mapFlyToken;
+        map.flyTo([state.userLocation.lat, state.userLocation.lng], 16, { duration: 0.85 });
+        if (userMarker) {
+          map.once("moveend", () => {
+            if (state.mapFlyToken === flyToken) userMarker.openPopup();
+          });
+        }
+        // 傳入 flyToUser=true：若新取得的即時座標與舊座標相差超過 12 公尺，定位完成後會自動平滑校正至最新位置
+        triggerImmediateLocationRefresh(true);
+      } else {
+        triggerImmediateLocationRefresh(true);
+      }
+    };
+
+    document.getElementById("locateMeHeaderBtn").addEventListener("click", handleLocateMeClick);
+    document.getElementById("locateMeMapBtn").addEventListener("click", handleLocateMeClick);
+
+    // Toggle 60s auto-polling
+    document.getElementById("toggleAutoGpsBtn").addEventListener("click", () => {
+      if (state.trackingEnabled) {
+        stopLocationTracking();
+      } else {
+        startLocationTracking({ flyToUser: false });
+      }
+    });
+
+    // Toggle camera follow user
+    document.getElementById("followUserBtn").addEventListener("click", (e) => {
+      state.followUser = !state.followUser;
+      e.currentTarget.classList.toggle("follow-on", state.followUser);
+      if (state.followUser) {
+        if (!state.trackingEnabled) {
+          startLocationTracking({ flyToUser: true });
+        } else if (state.userLocation) {
+          map.flyTo([state.userLocation.lat, state.userLocation.lng], Math.max(map.getZoom(), 16));
+        }
+      }
+    });
+
+    // Menu hide / open toggles (Pure Map Mode)
+    const handleToggleMenu = () => {
+      setMenuHidden(!state.menuHidden);
+    };
+    document.getElementById("toggleMenuHeaderBtn").addEventListener("click", handleToggleMenu);
+    document.getElementById("toggleMenuMapBtn").addEventListener("click", handleToggleMenu);
+    document.getElementById("hideMenuSidebarBtn").addEventListener("click", () => {
+      setMenuHidden(true);
+    });
+
+    // Mobile expand/collapse map toggle
+    document.getElementById("mobileExpandMapBtn").addEventListener("click", (e) => {
+      const ws = document.getElementById("mainWorkspace");
+      const expanded = ws.classList.toggle("map-expanded");
+      e.currentTarget.textContent = expanded ? "📋 展開清單" : "🗺️ 放大地圖";
+      setTimeout(() => map.invalidateSize(), 240);
+    });
+
+    // Trip Info Modal (每次開啟時即時依當下日期與時間重新渲染航班狀態與動態連結)
+    const modal = document.getElementById("tripInfoModal");
+    document.getElementById("openTripInfoBtn").addEventListener("click", () => {
+      refreshAllLiveFlightStatuses();
+      renderTripInfoModal();
+      modal.classList.remove("hidden");
+    });
+    document.getElementById("closeTripInfoBtn").addEventListener("click", () => {
+      state.leaderPromptOpen = false;
+      state.leaderPwdError = "";
+      modal.classList.add("hidden");
+    });
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) {
+        state.leaderPromptOpen = false;
+        state.leaderPwdError = "";
+        modal.classList.add("hidden");
+      }
+    });
+
+    // 網路恢復連線時自動清除路線失敗冷卻並補抓最新氣象與選取路線
+    window.addEventListener("online", () => {
+      clearAllRouteFailures(failedHotelRouteMeta);
+      clearAllRouteFailures(failedUserRouteMeta);
+      fetchAllSpotsAndHotelsWeather(false);
+      refreshAllLiveFlightStatuses();
+      if (state.selectedPlaceId) {
+        const sel = placeById.get(state.selectedPlaceId);
+        if (sel && (sel.category === "cvs" || sel.category === "supermarket")) {
+          ensureHotelToStoreRoute(sel, true);
+          if (state.userLocation) ensureUserToStoreRoute(sel, true);
+        }
+      }
+      if (state.userLocation) {
+        scheduleNearbyVisibleUserStoreRoutes();
+      }
+      startGentleStoreRoutesPrefetch();
+    });
+  }
+
+  // ==================== Unified Browser Tab Favicon (🗾) ====================
+  function applyUnifiedBrandFavicon() {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 64;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      // 繪製與網頁左上角 .brand-logo 相同的深藍漸層圓角底框
+      const grad = ctx.createLinearGradient(0, 0, 64, 64);
+      grad.addColorStop(0, "#1e3a8a");
+      grad.addColorStop(1, "#2563eb");
+      ctx.fillStyle = grad;
+
+      const r = 14;
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(64 - r, 0);
+      ctx.quadraticCurveTo(64, 0, 64, r);
+      ctx.lineTo(64, 64 - r);
+      ctx.quadraticCurveTo(64, 64, 64 - r, 64);
+      ctx.lineTo(r, 64);
+      ctx.quadraticCurveTo(0, 64, 0, 64 - r);
+      ctx.lineTo(0, r);
+      ctx.quadraticCurveTo(0, 0, r, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // 使用瀏覽器原生彩色圖示繪製相同的 🗾
+      ctx.font = "40px 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("🗾", 32, 34);
+
+      const pngDataUrl = canvas.toDataURL("image/png");
+      let link = document.getElementById("pageFavicon");
+      if (!link) {
+        link = document.createElement("link");
+        link.id = "pageFavicon";
+        document.head.appendChild(link);
+      }
+      link.rel = "icon";
+      link.type = "image/png";
+      link.href = pngDataUrl;
+    } catch (_) {
+      // fallback to inline data:image/svg+xml in index.html
+    }
+  }
+
+  // ==================== Bootstrap ====================
+  function detectInitialDayOnEntry() {
+    const ctx = getCurrentDateContext();
+    state.todayIso = ctx.isoDate;
+    const matched = DATA.days.find((d) => d.isoDate === ctx.isoDate);
+    if (matched) {
+      // 處於旅遊期間（2026/12/19 ～ 2026/12/26）：預設顯示當天行程畫面
+      state.todayTripDay = matched.day;
+      state.selectedDay = matched.day;
+    } else {
+      // 非旅遊期間：預設顯示全部行程
+      state.todayTripDay = null;
+      state.selectedDay = "all";
+    }
+  }
+
+  function init() {
+    applyUnifiedBrandFavicon();
+    loadCachedWalkRoutes();
+    loadCachedWeather();
+    detectInitialDayOnEntry();
+    initMarkers();
+    renderDayTabs();
+    renderDaySummary();
+    renderQuickJumpOptions();
+    renderCategoryCounts();
+    renderPlacesList();
+    updateHeaderFlightBadge();
+    renderTripInfoModal();
+    refreshMapMarkers();
+    fitVisibleJapanBounds();
+    bindEvents();
+
+    // 若處於航班前一天、當天、後一天，立即在畫面上載入即時航班狀態看板，並每 60 秒自動刷新
+    refreshAllLiveFlightStatuses();
+    state.flightRefreshTimerId = setInterval(() => {
+      refreshAllLiveFlightStatuses();
+    }, 60000);
+
+    // 載入全部飯店與景點當日當地最新天氣預報（Open-Meteo JMA + ECMWF），並每 15 分鐘自動更新
+    fetchAllSpotsAndHotelsWeather(false);
+    state.weatherRefreshTimerId = setInterval(() => {
+      fetchAllSpotsAndHotelsWeather(true);
+    }, 15 * 60 * 1000);
+
+    // 若預設切到旅遊當天，將上方天數標籤列捲動至當天按鈕可見位置
+    if (state.todayTripDay != null) {
+      const activeTab = document.querySelector(`.day-tab[data-day="${state.todayTripDay}"]`);
+      if (activeTab) {
+        activeTab.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
+    }
+
+    // 啟動每 60 秒自動更新定位（初次載入不強制把地圖從日本拉回台灣，保留日本行程視野）
+    startLocationTracking({ flyToUser: false });
+
+    // 背景溫和預先載入各飯店至周邊超商／超市的真實地圖步行路徑與步行時間
+    startGentleStoreRoutesPrefetch();
+  }
+
+  init();
+})();
