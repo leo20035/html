@@ -191,3 +191,18 @@ TravelTokyo2026 互動旅遊地圖 — 版本更新歷史紀錄 (Update History)
   - 升級航班電子看板為起降雙機場雙端合併呈現（fetchDualAirportOfficialFids / resolveDualLegFlightStatus / buildOnScreenFidsBoardHtml）：
       * 回程 JX801 同時整合「成田出發端（成田 T2 報到櫃台代號、成田出發登機門、預計起飛時間與狀態）」與「桃園抵達端（預計抵達時間、桃機行李轉盤與機門）」。
       * 去程 JX804 同時整合「桃園出發端（報到櫃台、出發登機門、預計起飛）」與「成田抵達端（預計抵達時間、成田抵達機門與入境大廳）」，並於看板新增成田機場官方看板備用連結。
+
+--------------------------------------------------------------------------------
+
+[2026-12-13 21:13] 雙機場獨立備援與分站時效檢核、成田登機門異動與狀態細化及跨日預覽防護優化
+  - 拆分雙機場同步狀態判斷，消除單一機場查無航班時阻擋另一機場備援之問題（fetchDualAirportOfficialFids）：
+      * 以逐機場獨立集合（freshOfficialSyncedAirports）取代原全域同步旗標；當桃園端尚無目標日航班或僅舊版單源 JSON 存在時，不再阻擋成田端獨立查詢備援，確保兩座機場故障隔離與獨立補抓。
+  - 實作起飛端與抵達端分站獨立時效驗證與逾時警示（normalizeSyncedLegFromJson / evaluateLegFreshness / buildOnScreenFidsBoardHtml）：
+      * 嚴格以各機場自身之 officialPublishedAt 與 syncedAt 獨立計算資料年齡與 120 分鐘有效期限，不再以整份 JSON 更新時間或另一機場之新時戳掩蓋單一機場過期快照。
+      * 看板頁尾改為起飛端與抵達端雙欄並列顯示各自發布／同步時戳（無發布時戳之即時擷取明確標示「即時擷取（官方發布時間未知）」），任一端超過 30 分鐘即獨立觸發該端逾時提示。
+  - 補齊成田機場登機門異動解析與官方專屬狀態分類（nrt_narita.py / nrt-provider.js / classifyFlightStatus / styles.css）：
+      * 擴充成田登機門解析器（extract_nrt_gate_display / extractNaritaGateDisplay），優先採用異動後登機門（支援 changeGate、changeGateNo 與多筆登機門歷程陣列）並同時標註原登機門（如「65（原 63）」）。
+      * 新增「登機完畢 / GATE CLOSE」專屬狀態樣式（.fids-status-badge.gateclosed）以區隔開放登機中狀態，並補齊成田官方「請前往登機口 / GO TO GATE」、「NEW TIME」、「登機口變更」等繁中與英文狀態映射。
+  - 強化預覽模式單端樣本標示、跨日狀態隔離與桃機當日樣本對齊（tpe_taoyuan.py / tpe-provider.js / resolveDualLegFlightStatus）：
+      * 桃機模組於非航班日預覽回退時優先選取台北當日執飛同班號（與成田日本當日基準對齊），避免優先抓到隔日空白預告班表。
+      * 當起降任一端為非目標航班日樣本時，於對應欄位與狀態列逐端標明實際樣本日期（如「(預覽 12/13)」），且雙端分屬不同日期時禁止跨日混併狀態並顯示跨日樣本提示。

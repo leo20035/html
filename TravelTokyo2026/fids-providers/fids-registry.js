@@ -65,6 +65,30 @@
     }
   }
 
+  function getTpeTodayIso() {
+    try {
+      const fmt = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Taipei",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      });
+      const parts = {};
+      fmt.formatToParts(new Date()).forEach((p) => {
+        if (p.type !== "literal") parts[p.type] = p.value;
+      });
+      if (parts.year && parts.month && parts.day) {
+        return `${parts.year}-${parts.month}-${parts.day}`;
+      }
+    } catch (_) {
+      // fallback below
+    }
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+      d.getDate()
+    ).padStart(2, "0")}`;
+  }
+
   function getJstTodayIso() {
     try {
       const fmt = new Intl.DateTimeFormat("en-CA", {
@@ -158,6 +182,7 @@
       parseValidOfficialTimestamp,
       extractHttpLastModifiedDate,
       fetchWithTimeout,
+      getTpeTodayIso,
       getJstTodayIso
     }
   };

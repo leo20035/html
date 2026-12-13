@@ -15,7 +15,8 @@
     extractClockHHMM,
     parseValidOfficialTimestamp,
     extractHttpLastModifiedDate,
-    fetchWithTimeout
+    fetchWithTimeout,
+    getTpeTodayIso
   } = reg.utils;
 
   const TPE_RAW_URL = "https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt";
@@ -114,7 +115,10 @@
         let isDemoSample = false;
 
         if (!matched && isSimulated) {
-          matched = candidates[candidates.length - 1];
+          const todayTpeIso = typeof getTpeTodayIso === "function" ? getTpeTodayIso() : "";
+          matched =
+            (todayTpeIso && candidates.find((r) => r.schedDateIso === todayTpeIso)) ||
+            candidates[candidates.length - 1];
           isDemoSample = true;
         }
 

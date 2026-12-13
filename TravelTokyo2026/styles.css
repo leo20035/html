@@ -1822,6 +1822,11 @@ html, body {
   animation: pulseDot 1.6s infinite;
 }
 
+.fids-status-badge.gateclosed {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
 .fids-status-badge.checkin {
   background: #0369a1;
   color: #e0f2fe;

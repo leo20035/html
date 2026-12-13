@@ -22,6 +22,59 @@
 
   const NRT_SEARCH_BASE = "https://www.narita-airport.jp/api/bff/searchFlight/";
 
+  function extractGateList(rawGateField) {
+    const out = [];
+    if (!rawGateField) return out;
+    if (typeof rawGateField === "string") {
+      const v = rawGateField.trim();
+      if (v) out.push(v);
+      return out;
+    }
+    if (Array.isArray(rawGateField)) {
+      rawGateField.forEach((item) => {
+        if (item && typeof item === "object") {
+          const origV = String(item.gateNo || item.name || "").trim();
+          const chgV = String(item.changeGateNo || "").trim();
+          if (origV && out.indexOf(origV) === -1) out.push(origV);
+          if (chgV && out.indexOf(chgV) === -1) out.push(chgV);
+        } else if (typeof item === "string" && item.trim()) {
+          const sv = item.trim();
+          if (out.indexOf(sv) === -1) out.push(sv);
+        }
+      });
+      return out;
+    }
+    if (typeof rawGateField === "object") {
+      const chgSub = rawGateField.changeNameOfGate || rawGateField.changeGate;
+      const origSub = rawGateField.nameOfGate || rawGateField.gate;
+      if (chgSub) return extractGateList(chgSub);
+      if (origSub) return extractGateList(origSub);
+      const single = String(
+        rawGateField.changeGateNo || rawGateField.gateNo || rawGateField.name || ""
+      ).trim();
+      if (single) out.push(single);
+    }
+    return out;
+  }
+
+  function extractNaritaGateDisplay(matchedRow) {
+    if (!matchedRow || typeof matchedRow !== "object") return "";
+    const origGates = extractGateList(matchedRow.gate);
+    const changedGates = extractGateList(matchedRow.changeGate || matchedRow.changedGate);
+
+    if (changedGates.length > 0) {
+      const latest = changedGates[changedGates.length - 1];
+      const orig = origGates.length > 0 ? origGates[0] : "";
+      return orig && orig !== latest ? `${latest}（原 ${orig}）` : latest;
+    }
+    if (origGates.length >= 2) {
+      const latest = origGates[origGates.length - 1];
+      const first = origGates[0];
+      return first !== latest ? `${latest}（原 ${first}）` : latest;
+    }
+    return origGates.length > 0 ? origGates[0] : "";
+  }
+
   function inferCrossMidnightEstDate(schedDateIso, schedClock, estClock) {
     if (!schedDateIso || !schedClock || !estClock || schedClock === estClock) {
       return schedDateIso;
@@ -96,10 +149,7 @@
         ? "成田 T3 第三航廈"
         : `成田 ${terminalShort}`;
 
-    let gate = "";
-    if (Array.isArray(matchedRow.gate) && matchedRow.gate.length > 0 && matchedRow.gate[0]) {
-      gate = String(matchedRow.gate[0].gateNo || "").trim();
-    }
+    const gate = extractNaritaGateDisplay(matchedRow);
 
     let counterOrLobby = "";
     const cWrap = matchedRow.checkInCounterOrArrivalLobby;
@@ -234,6 +284,7 @@
     airportCode: "NRT",
     airportName: "東京成田國際機場",
     buildSearchUrl,
+    extractNaritaGateDisplay,
     parseSearchJson,
     fetchLegs
   });
