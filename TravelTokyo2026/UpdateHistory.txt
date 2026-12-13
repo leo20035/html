@@ -181,3 +181,13 @@ TravelTokyo2026 互動旅遊地圖 — 版本更新歷史紀錄 (Update History)
 [2026-12-13 16:55] 地圖浮動快捷鈕區分「選擇日期行程全覽」與「日本行程全覽」並連動篩選狀態
   - 將原地圖右上角浮動快捷鈕調整為「📅 選擇日期行程全覽」（showSelectedDateOverview）：點擊後維持目前所選天數，自動將地點類別切換至「全部」、收合單點詳細卡並縮放呈現該日完整日本行程範圍。
   - 於正下方新增「🗾 日本行程全覽」按鈕（showFullJapanTripOverview）：點擊後自動切換至「全部行程 8天總覽」與「全部 (50)」類別，並將地圖視角縮放至八日完整日本行程全覽範圍，同時優化行動版浮動按鈕間距。
+
+--------------------------------------------------------------------------------
+
+[2026-12-13 20:35] 桃園（TPE）與成田（NRT）官方即時航班獨立模組化拆分及去回程雙機場雙端串接
+  - 建立前後端對稱之可跨專案複用機場資料源轉接器架構（.github/scripts/fids_providers/ 與 TravelTokyo2026/fids-providers/）：
+      * 獨立拆分桃園國際機場模組（tpe_taoyuan.py / tpe-provider.js）與東京成田國際機場模組（nrt_narita.py / nrt-provider.js，串接成田官方 /api/bff/searchFlight/ 繁體中文 JSON），並建立通用註冊表（fids-registry.js）與跨專案擴充開發指南（fids-providers/README.md）。
+      * 統一各機場輸出為標準欄位結構（Normalized Airport Leg Schema），且各機場請求完全隔離、獨立降級，單一來源異常時不影響另一機場同步。
+  - 升級航班電子看板為起降雙機場雙端合併呈現（fetchDualAirportOfficialFids / resolveDualLegFlightStatus / buildOnScreenFidsBoardHtml）：
+      * 回程 JX801 同時整合「成田出發端（成田 T2 報到櫃台代號、成田出發登機門、預計起飛時間與狀態）」與「桃園抵達端（預計抵達時間、桃機行李轉盤與機門）」。
+      * 去程 JX804 同時整合「桃園出發端（報到櫃台、出發登機門、預計起飛）」與「成田抵達端（預計抵達時間、成田抵達機門與入境大廳）」，並於看板新增成田機場官方看板備用連結。

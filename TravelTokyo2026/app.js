@@ -3877,89 +3877,57 @@
     }
   }
 
-  // 解析桃園國際機場官方 a_flight_v4.txt CSV 內容，擷取 JX804 (出境 D) 與 JX801 (入境 A)
-  function parseTaoyuanFidsTxt(rawText, dateCtx, metaOptions = {}) {
-    const { officialPublishedAt = null, isViaProxy = false } = metaOptions;
-    const validPubDate = parseValidOfficialTimestamp(officialPublishedAt);
-    const results = {};
-    if (!rawText || typeof rawText !== "string") return results;
+  // 雙機場（起飛機場 depLeg ＋ 抵達機場 arrLeg）狀態優先序合併器：
+  // 例如回程 JX801 飛行途中，成田出發端顯示「已起飛」而桃機抵達端仍顯示「準時」，自動優先呈現「✈️ 已起飛」；降落後桃機端轉為「已到」則晉升為「🟣 已到」。
+  function resolveDualLegFlightStatus(depLeg, arrLeg, flight, nowDate, adsbInfo, hasLiveOfficial) {
+    const depRaw = depLeg && depLeg.statusRaw ? String(depLeg.statusRaw).trim() : "";
+    const arrRaw = arrLeg && arrLeg.statusRaw ? String(arrLeg.statusRaw).trim() : "";
 
-    const lines = rawText.split(/\r?\n/);
-    const rowsByFlightCode = { JX804: [], JX801: [] };
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      const cols = line.split(",");
-      if (cols.length < 14) continue;
-
-      const terminal = (cols[0] || "").trim();
-      const direction = (cols[1] || "").trim().toUpperCase(); // D=出境, A=入境
-      const carrier = (cols[2] || "").trim().toUpperCase();
-      const flightNum = (cols[4] || "").trim().replace(/^0+/, "");
-
-      if (carrier !== "JX") continue;
-
-      const code = `JX${flightNum}`;
-      if (code === "JX804" && direction !== "D") continue;
-      if (code === "JX801" && direction !== "A") continue;
-      if (code !== "JX804" && code !== "JX801") continue;
-
-      const schedDateIso = (cols[6] || "").trim().replace(/\//g, "-");
-      const schedClock = extractClockHHMM(cols[7], "");
-      const estDateIso = (cols[8] || "").trim().replace(/\//g, "-");
-      const estClock = extractClockHHMM(cols[9], schedClock);
-      const gate = (cols[5] || "").trim();
-      const statusRaw = (cols[13] || "").trim();
-      const aircraft = (cols[14] || "").trim();
-      const baggage = cols.length > 18 ? (cols[18] || "").trim() : "";
-      const counter = cols.length > 19 ? (cols[19] || "").trim() : "";
-
-      rowsByFlightCode[code].push({
-        terminal: terminal ? `T${terminal} 第${terminal === "1" ? "一" : "二"}航廈` : "T1 第一航廈",
-        direction,
-        code,
-        gate,
-        schedDateIso,
-        schedClock,
-        estDateIso,
-        estClock,
-        statusRaw,
-        aircraft,
-        baggage,
-        counter
-      });
+    if (!depRaw && !arrRaw) {
+      return classifyFlightStatus("", flight, nowDate, adsbInfo, hasLiveOfficial);
+    }
+    if (depRaw && !arrRaw) {
+      return classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
+    }
+    if (!depRaw && arrRaw) {
+      return classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
     }
 
-    (DATA.tripInfo.flights || []).forEach((f) => {
-      const candidates = rowsByFlightCode[f.flightCode] || [];
-      if (candidates.length === 0) return;
+    const cDep = classifyFlightStatus(depRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
+    const cArr = classifyFlightStatus(arrRaw, flight, nowDate, adsbInfo, hasLiveOfficial);
 
-      // 優先嚴格比對行程航班當日 (2026-12-19 / 2026-12-26)
-      let matched = candidates.find((r) => r.schedDateIso === f.flightDate);
-      let isDemoSample = false;
+    if (cDep.badgeClass === "cancelled") return cDep;
+    if (cArr.badgeClass === "cancelled") return cArr;
+    if (cArr.badgeClass === "arrived") return cArr;
+    if (cDep.badgeClass === "delayed") return cDep;
+    if (cArr.badgeClass === "delayed") return cArr;
+    if (cDep.badgeClass === "pending") return cDep;
+    if (cArr.badgeClass === "pending") return cArr;
+    if (cDep.badgeClass === "airborne") return cDep;
+    if (cArr.badgeClass === "airborne") return cArr;
+    if (cDep.badgeClass === "boarding") return cDep;
+    if (cDep.badgeClass === "checkin") return cDep;
+    if (cDep.badgeClass === "ontime") return cDep;
+    if (cArr.badgeClass === "ontime") return cArr;
+    return cDep;
+  }
 
-      // 若使用者透過 ?date=... 在非實際航班週預覽測試，取今日真實同班號即時資料作為畫面展示
-      if (!matched && dateCtx && dateCtx.isSimulated) {
-        matched = candidates[candidates.length - 1];
-        isDemoSample = true;
-      }
+  // 相容封裝：委派至獨立拆分之桃園機場模組 (window.AirportFidsRegistry -> TPE)
+  function parseTaoyuanFidsTxt(rawText, dateCtx, metaOptions = {}) {
+    const reg = window.AirportFidsRegistry;
+    const tpeProvider = reg && reg.getProvider("TPE");
+    if (!tpeProvider || typeof tpeProvider.parseCsv !== "function") return {};
 
-      if (matched) {
-        results[f.id] = {
-          ...matched,
-          isDemoSample,
-          officialPublishedAt: validPubDate,
-          officialSyncedAt: null,
-          officialUpdatedAt: validPubDate,
-          sourceName: isViaProxy
-            ? "桃園國際機場官方航班檔 (代理擷取)"
-            : "桃園國際機場官方即時航班 (FIDS 直連)"
-        };
-      }
+    const queries = (DATA.tripInfo.flights || []).map((f) => ({
+      key: f.id,
+      flightCode: f.flightCode,
+      direction: f.depAirportCode === "TPE" ? "D" : "A",
+      targetDate: f.flightDate
+    }));
+    return tpeProvider.parseCsv(rawText, queries, {
+      ...metaOptions,
+      isSimulated: Boolean(dateCtx && dateCtx.isSimulated)
     });
-
-    return results;
   }
 
   async function fetchWithTimeout(url, options = {}, timeoutMs = 5500) {
@@ -4033,8 +4001,57 @@
       .sort((a, b) => b.tsMs - a.tsMs);
   }
 
-  async function fetchTaoyuanOfficialFids(dateCtx) {
-    // 1. 並行讀取 GitHub Raw 最新 main 分支 JSON 與同網域 ./flight-status.json，先驗證時間戳效期再取最新有效版本
+  function normalizeSyncedLegFromJson(rawLeg, flight, fallbackAirportCode, fallbackDir, metaCtx) {
+    if (!rawLeg || typeof rawLeg !== "object") return null;
+    const schedIso = String(rawLeg.schedDateIso || "").trim();
+    if (!schedIso) return null;
+    const isSimulated = Boolean(metaCtx && metaCtx.isSimulated);
+    if (schedIso !== flight.flightDate && !isSimulated) {
+      return null;
+    }
+    const apCode = String(rawLeg.airportCode || fallbackAirportCode || "").toUpperCase();
+    const apMeta = metaCtx && metaCtx.airportsMeta && metaCtx.airportsMeta[apCode];
+    const legPubAt = parseValidOfficialTimestamp(
+      rawLeg.officialPublishedAt ||
+        (apMeta && apMeta.officialPublishedAt) ||
+        (apCode === "TPE" ? metaCtx.defaultPublishedAt : null),
+      24 * 3600 * 1000
+    );
+    const legSyncAt =
+      parseValidOfficialTimestamp(rawLeg.syncedAt || (apMeta && apMeta.syncedAt), 120 * 60000) ||
+      metaCtx.officialSyncedAt;
+
+    return {
+      ...rawLeg,
+      airportCode: apCode,
+      direction: String(rawLeg.direction || fallbackDir || "D").toUpperCase(),
+      isDemoSample: schedIso !== flight.flightDate,
+      officialPublishedAt: legPubAt,
+      officialSyncedAt: legSyncAt,
+      officialUpdatedAt: legPubAt || legSyncAt,
+      sourceName:
+        apCode === "NRT"
+          ? metaCtx.isRaw
+            ? "成田機場官方資料 (NRT GitHub Raw 同步)"
+            : "成田機場官方資料 (NRT GitHub 同步)"
+          : metaCtx.isRaw
+          ? "桃園機場官方資料 (TPE GitHub Raw 同步)"
+          : "桃園機場官方資料 (TPE GitHub 同步)"
+    };
+  }
+
+  // 協調讀取「桃園機場 (TPE)」與「成田機場 (NRT)」獨立模組資料：
+  // 1. 優先由 GitHub Actions 雙源同步 JSON 讀取起降雙端 (depLeg + arrLeg)
+  // 2. 若 JSON 逾時或僅含單一機場，透過 window.AirportFidsRegistry 針對缺少之機場獨立補抓
+  async function fetchDualAirportOfficialFids(activeFlights, dateCtx) {
+    const flightsToResolve =
+      Array.isArray(activeFlights) && activeFlights.length > 0
+        ? activeFlights
+        : DATA.tripInfo.flights || [];
+    const isSimulated = Boolean(dateCtx && dateCtx.isSimulated);
+    const byFlightId = {};
+    let hasFreshOfficialEmptySync = false;
+
     try {
       const candidates = buildFlightStatusJsonCandidates();
       const settled = await Promise.allSettled(
@@ -4055,84 +4072,113 @@
         .map((r) => r.value);
       const freshPayloads = selectFreshFlightStatusPayloads(fulfilledPayloads, nowMs);
 
-      let hasFreshOfficialEmptySync = false;
       for (let pIdx = 0; pIdx < freshPayloads.length; pIdx++) {
         const best = freshPayloads[pIdx];
         const json = best.json;
         const officialSyncedAt = new Date(best.tsMs);
-        const officialPublishedAt = parseValidOfficialTimestamp(
+        const defaultPublishedAt = parseValidOfficialTimestamp(
           json.officialPublishedAt,
           24 * 3600 * 1000
         );
-        const officialUpdatedAt = officialPublishedAt || officialSyncedAt;
-        const parsed = {};
+        const metaCtx = {
+          isSimulated,
+          isRaw: best.isRaw,
+          officialSyncedAt,
+          defaultPublishedAt,
+          airportsMeta: json.airports || null
+        };
 
-        (DATA.tripInfo.flights || []).forEach((f) => {
+        let matchedAny = false;
+        flightsToResolve.forEach((f) => {
           const rec = json.flights[f.flightCode];
-          if (rec && (rec.schedDateIso === f.flightDate || (dateCtx && dateCtx.isSimulated))) {
-            parsed[f.id] = {
-              ...rec,
-              officialPublishedAt,
-              officialSyncedAt,
-              officialUpdatedAt,
-              isDemoSample: rec.schedDateIso !== f.flightDate,
-              sourceName: best.isRaw
-                ? "桃園機場官方資料 (GitHub Raw 即時同步)"
-                : "桃園機場官方資料 (GitHub 同步)"
-            };
+          if (!rec || typeof rec !== "object") return;
+
+          let depLeg = normalizeSyncedLegFromJson(
+            rec.depLeg,
+            f,
+            f.depAirportCode,
+            "D",
+            metaCtx
+          );
+          let arrLeg = normalizeSyncedLegFromJson(
+            rec.arrLeg,
+            f,
+            f.arrAirportCode,
+            "A",
+            metaCtx
+          );
+
+          // 相容舊版單一桃園機場結構之 flight-status.json
+          if (!depLeg && !arrLeg && rec.schedDateIso) {
+            if (f.depAirportCode === "TPE") {
+              depLeg = normalizeSyncedLegFromJson(rec, f, "TPE", "D", metaCtx);
+            } else if (f.arrAirportCode === "TPE") {
+              arrLeg = normalizeSyncedLegFromJson(rec, f, "TPE", "A", metaCtx);
+            }
+          }
+
+          if (depLeg || arrLeg) {
+            byFlightId[f.id] = { depLeg, arrLeg };
+            matchedAny = true;
           }
         });
 
-        if (Object.keys(parsed).length > 0) {
-          return parsed;
+        if (matchedAny) {
+          break;
         }
-        // 若 GitHub Actions 近期已正常同步但機場尚未發布目標航班日資料，記錄狀態避免重複呼叫第三方代理
-        if (json.syncedFromOfficial && !(dateCtx && dateCtx.isSimulated)) {
+        if (json.syncedFromOfficial && !isSimulated) {
           hasFreshOfficialEmptySync = true;
         }
       }
-
-      if (hasFreshOfficialEmptySync) {
-        return {};
-      }
     } catch (_) {
-      // ignore if flight-status.json not generated yet
+      // fallback to frontend modular providers below
     }
 
-    // 2. 前端直接抓取桃園國際機場官方 Open Data (a_flight_v4.txt，Big5 編碼解碼)
-    const tpeUrl = `https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt?t=${Date.now()}`;
-    const endpoints = [
-      tpeUrl,
-      `https://api.allorigins.win/raw?url=${encodeURIComponent(tpeUrl)}`,
-      `https://corsproxy.io/?${encodeURIComponent("https://www.taoyuan-airport.com/uploads/flightx/a_flight_v4.txt")}`
-    ];
-
-    for (let i = 0; i < endpoints.length; i++) {
-      try {
-        const resp = await fetchWithTimeout(endpoints[i], {}, 5500);
-        if (!resp.ok) continue;
-        const buf = await resp.arrayBuffer();
-        let decoded = "";
-        try {
-          decoded = new TextDecoder("big5").decode(buf);
-        } catch (_) {
-          decoded = new TextDecoder("utf-8").decode(buf);
-        }
-        if (decoded && decoded.includes("JX")) {
-          const isViaProxy = i > 0;
-          // 僅直連桃機官網時採用其 HTTP Last-Modified 作為官方發布時間；經第三方 CORS 代理時不誤將代理標頭或本機時間當作官方發布時間
-          const headerPublishedAt = !isViaProxy ? extractHttpLastModifiedDate(resp) : null;
-          return parseTaoyuanFidsTxt(decoded, dateCtx, {
-            officialPublishedAt: headerPublishedAt,
-            isViaProxy
+    // 2. 針對尚未由同步 JSON 取得之起飛端或抵達端（例如預覽模式或舊版 JSON 缺 NRT 端），交由獨立註冊之機場模組補抓
+    const reg = window.AirportFidsRegistry;
+    if (reg && (!hasFreshOfficialEmptySync || isSimulated)) {
+      const missingQueries = [];
+      flightsToResolve.forEach((f) => {
+        const current = byFlightId[f.id] || { depLeg: null, arrLeg: null };
+        if (!current.depLeg && reg.getProvider(f.depAirportCode)) {
+          missingQueries.push({
+            key: `${f.id}:dep`,
+            flightId: f.id,
+            role: "depLeg",
+            airportCode: f.depAirportCode,
+            direction: "D",
+            flightCode: f.flightCode,
+            targetDate: f.flightDate
           });
         }
-      } catch (_) {
-        // try next endpoint
+        if (!current.arrLeg && reg.getProvider(f.arrAirportCode)) {
+          missingQueries.push({
+            key: `${f.id}:arr`,
+            flightId: f.id,
+            role: "arrLeg",
+            airportCode: f.arrAirportCode,
+            direction: "A",
+            flightCode: f.flightCode,
+            targetDate: f.flightDate
+          });
+        }
+      });
+
+      if (missingQueries.length > 0) {
+        const fetchedLegs = await reg.fetchLegsByAirport(missingQueries, { isSimulated });
+        missingQueries.forEach((q) => {
+          const leg = fetchedLegs[q.key];
+          if (leg) {
+            if (!byFlightId[q.flightId]) {
+              byFlightId[q.flightId] = { depLeg: null, arrLeg: null };
+            }
+            byFlightId[q.flightId][q.role] = leg;
+          }
+        });
       }
     }
 
-    return {};
+    return byFlightId;
   }
 
   // 僅於「實際搭機日且接近表定起降時段（起飛前 2 小時至抵達後 8 小時）」才啟用即時 ADS-B 空中雷達，
@@ -4205,13 +4251,16 @@
       isFlightInLiveRadarWindow(f, dateCtx)
     );
     const [fidsById, adsbById] = await Promise.all([
-      fetchTaoyuanOfficialFids(dateCtx),
+      fetchDualAirportOfficialFids(activeFlights, dateCtx),
       fetchOpenSkyAirborneMap(radarEligibleFlights)
     ]);
 
     const now = new Date();
     activeFlights.forEach((f) => {
-      const fids = fidsById[f.id] || null;
+      const pair = fidsById[f.id] || { depLeg: null, arrLeg: null };
+      const depLeg = pair.depLeg || null;
+      const arrLeg = pair.arrLeg || null;
+      const anyLeg = depLeg || arrLeg;
       const adsb = adsbById[f.id] || null;
       const schedDepDefault = extractClockHHMM(f.depTime, "--:--");
       const schedArrDefault = extractClockHHMM(f.arrTime, "--:--");
@@ -4224,71 +4273,144 @@
       let arrDayOffset = 0;
       let estDepShortDate = "";
       let estArrShortDate = "";
-      let terminal = f.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2";
-      let gateLabel = f.depAirportCode === "TPE" ? "桃園出發登機門" : "桃園抵達機門";
-      let gate = "待公布";
-      let counterOrBaggageLabel = f.depAirportCode === "TPE" ? "桃園報到櫃台" : "桃機行李轉盤";
-      let counterOrBaggageVal = f.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布";
-      let aircraft = "星宇客機";
-      let rawStatusText = "";
-      let sourceName = "表定時刻自動推算（待機場公布即時異動）";
-      let isDemoSample = false;
 
-      if (fids) {
-        sourceName = fids.sourceName;
-        isDemoSample = Boolean(fids.isDemoSample);
-        rawStatusText = fids.statusRaw || "";
-        if (fids.aircraft) aircraft = fids.aircraft;
-        if (fids.gate) gate = fids.gate;
+      const isOutbound = f.depAirportCode === "TPE";
+      let depTermShort = isOutbound ? "T1" : "T2";
+      let arrTermShort = isOutbound ? "T2" : "T1";
 
-        if (f.depAirportCode === "TPE") {
-          // 去程 JX804 (桃園出境)
-          terminal = fids.terminal || terminal;
-          schedDepClock = fids.schedClock || schedDepDefault;
-          estDepClock = fids.estClock || schedDepClock;
-          const baseDepIso = fids.schedDateIso || f.flightDate;
-          const targetDepIso = fids.estDateIso || baseDepIso;
-          depDayOffset = computeIsoDayDiff(baseDepIso, targetDepIso);
-          if (depDayOffset !== 0) {
-            estDepShortDate = formatIsoShortMonthDay(targetDepIso);
-          }
-          counterOrBaggageLabel = "桃園報到櫃台";
-          counterOrBaggageVal = fids.counter ? `${fids.counter} 櫃台` : "5 號櫃台";
-        } else {
-          // 回程 JX801 (成田起飛 -> 桃園入境)
-          terminal = `成田 T2 ➔ 桃機 ${fids.terminal ? fids.terminal.split(" ")[0] : "T1"}`;
-          schedArrClock = fids.schedClock || schedArrDefault;
-          estArrClock = fids.estClock || schedArrClock;
-          const baseArrIso = fids.schedDateIso || f.flightDate;
-          const targetArrIso = fids.estDateIso || baseArrIso;
-          arrDayOffset = computeIsoDayDiff(baseArrIso, targetArrIso);
-          if (arrDayOffset !== 0) {
-            estArrShortDate = formatIsoShortMonthDay(targetArrIso);
-          }
-          counterOrBaggageLabel = "桃機行李轉盤";
-          counterOrBaggageVal = fids.baggage ? `${fids.baggage} 號轉盤` : "待公布";
+      if (depLeg) {
+        schedDepClock = depLeg.schedClock || schedDepDefault;
+        estDepClock = depLeg.estClock || schedDepClock;
+        depTermShort =
+          depLeg.terminalShort ||
+          (depLeg.terminal ? depLeg.terminal.replace(/^成田\s*/, "").split(" ")[0] : depTermShort);
+        const baseDepIso = depLeg.schedDateIso || f.flightDate;
+        const targetDepIso = depLeg.estDateIso || baseDepIso;
+        depDayOffset = computeIsoDayDiff(baseDepIso, targetDepIso);
+        if (depDayOffset !== 0) {
+          estDepShortDate = formatIsoShortMonthDay(targetDepIso);
         }
       }
 
-      if (adsb && adsb.inAir && !fids) {
+      if (arrLeg) {
+        schedArrClock = arrLeg.schedClock || schedArrDefault;
+        estArrClock = arrLeg.estClock || schedArrClock;
+        arrTermShort =
+          arrLeg.terminalShort ||
+          (arrLeg.terminal ? arrLeg.terminal.replace(/^成田\s*/, "").split(" ")[0] : arrTermShort);
+        const baseArrIso = arrLeg.schedDateIso || f.flightDate;
+        const targetArrIso = arrLeg.estDateIso || baseArrIso;
+        arrDayOffset = computeIsoDayDiff(baseArrIso, targetArrIso);
+        if (arrDayOffset !== 0) {
+          estArrShortDate = formatIsoShortMonthDay(targetArrIso);
+        }
+      }
+
+      const terminal = isOutbound
+        ? `桃機 ${depTermShort} ➔ 成田 ${arrTermShort}`
+        : `成田 ${depTermShort} ➔ 桃機 ${arrTermShort}`;
+
+      let gateLabel;
+      let gateTooltip;
+      let gate = "待公布";
+      let counterOrBaggageLabel;
+      let counterOrBaggageVal;
+      let fourthCellLabel;
+      let fourthCellVal;
+
+      const knownAircraft =
+        (depLeg && depLeg.aircraft) || (arrLeg && arrLeg.aircraft) || "星宇客機";
+
+      if (isOutbound) {
+        // 去程 JX804：桃園出發 (depLeg=TPE) ➔ 成田抵達 (arrLeg=NRT)
+        gateLabel = "桃園出發登機門";
+        gateTooltip = "桃園國際機場出境登機門";
+        gate = (depLeg && depLeg.gate) || "待公布";
+
+        counterOrBaggageLabel = "桃園報到櫃台";
+        counterOrBaggageVal =
+          depLeg && depLeg.counter ? `${depLeg.counter} 櫃台` : "星宇 5 號櫃台";
+
+        const nrtArrParts = [];
+        if (arrLeg && arrLeg.gate) nrtArrParts.push(`${arrLeg.gate} 門`);
+        if (arrLeg && arrLeg.lobby) nrtArrParts.push(arrLeg.lobby);
+        if (nrtArrParts.length > 0) {
+          fourthCellLabel = "成田抵達機門 / 大廳";
+          fourthCellVal = nrtArrParts.join("・");
+        } else {
+          fourthCellLabel = "成田抵達 / 機型";
+          fourthCellVal = arrLeg ? `成田 ${arrTermShort}（待公布機門）` : knownAircraft;
+        }
+      } else {
+        // 回程 JX801：成田出發 (depLeg=NRT) ➔ 桃園抵達 (arrLeg=TPE)
+        if (depLeg || !(arrLeg && arrLeg.gate)) {
+          gateLabel = "成田出發登機門";
+          gateTooltip = "東京成田國際機場出境登機門（請併同現場看板確認）";
+          gate = (depLeg && depLeg.gate) || "待公布";
+        } else {
+          // 若成田端暫無連線但桃機端已提供入境機門，明確標示「桃園抵達機門」絕不混淆
+          gateLabel = "桃園抵達機門";
+          gateTooltip = "桃園國際機場入境停靠機門（成田出發登機門請依成田機場現場看板為準）";
+          gate = arrLeg.gate;
+        }
+
+        counterOrBaggageLabel = "成田報到櫃台";
+        counterOrBaggageVal =
+          depLeg && depLeg.counter ? `成田 ${depTermShort}・${depLeg.counter} 櫃台` : "待公布";
+
+        const tpeArrParts = [];
+        if (arrLeg && arrLeg.baggage) tpeArrParts.push(`${arrLeg.baggage} 號轉盤`);
+        if (arrLeg && arrLeg.gate && depLeg) tpeArrParts.push(`${arrLeg.gate} 機門`);
+        fourthCellLabel = "桃機行李轉盤";
+        fourthCellVal = tpeArrParts.length > 0 ? tpeArrParts.join("・") : "待公布";
+      }
+
+      let sourceName = "表定時刻自動推算（待機場公布即時異動）";
+      if (depLeg && arrLeg) {
+        const bothSynced = Boolean(depLeg.officialSyncedAt || arrLeg.officialSyncedAt);
+        sourceName = bothSynced
+          ? "桃機 (TPE) ＋ 成田 (NRT) 官方雙機場同步"
+          : "桃機 (TPE) ＋ 成田 (NRT) 官方雙機場即時連線";
+      } else if (anyLeg) {
+        sourceName = anyLeg.sourceName;
+      } else if (adsb && adsb.inAir) {
         sourceName = "公開空域 ADS-B 即時航跡";
       }
 
-      const hasLiveOfficial = Boolean(fids && !fids.isDemoSample);
-      const classified = classifyFlightStatus(
-        rawStatusText,
+      const isDemoSample = Boolean(
+        anyLeg &&
+          (!depLeg || depLeg.isDemoSample) &&
+          (!arrLeg || arrLeg.isDemoSample)
+      );
+      const hasLiveOfficial = Boolean(
+        (depLeg && !depLeg.isDemoSample) || (arrLeg && !arrLeg.isDemoSample)
+      );
+
+      const classified = resolveDualLegFlightStatus(
+        depLeg,
+        arrLeg,
         f,
         dateCtx.now,
         adsb,
         hasLiveOfficial
       );
 
+      const officialPublishedAt =
+        (depLeg && depLeg.officialPublishedAt) ||
+        (arrLeg && arrLeg.officialPublishedAt) ||
+        null;
+      const officialSyncedAt =
+        (depLeg && depLeg.officialSyncedAt) ||
+        (arrLeg && arrLeg.officialSyncedAt) ||
+        null;
+      const officialUpdatedAt = officialPublishedAt || officialSyncedAt;
+
       state.liveFlightData[f.id] = {
         loading: false,
         fetchedAt: now,
-        officialPublishedAt: fids && fids.officialPublishedAt ? fids.officialPublishedAt : null,
-        officialSyncedAt: fids && fids.officialSyncedAt ? fids.officialSyncedAt : null,
-        officialUpdatedAt: fids && fids.officialUpdatedAt ? fids.officialUpdatedAt : null,
+        officialPublishedAt,
+        officialSyncedAt,
+        officialUpdatedAt,
         hasLiveOfficial,
         sourceName,
         isDemoSample,
@@ -4298,10 +4420,13 @@
         conflictWarning: classified.conflictWarning || "",
         terminal,
         gateLabel,
+        gateTooltip,
         gate,
         counterOrBaggageLabel,
         counterOrBaggageVal,
-        aircraft,
+        fourthCellLabel,
+        fourthCellVal,
+        aircraft: knownAircraft,
         schedDepClock,
         estDepClock,
         depDayOffset,
@@ -4310,6 +4435,8 @@
         estArrClock,
         arrDayOffset,
         estArrShortDate,
+        hasDepLeg: Boolean(depLeg),
+        hasArrLeg: Boolean(arrLeg),
         adsb
       };
     });
@@ -4372,21 +4499,30 @@
         ? `<div class="fids-time-date-alert">${escapeHtml(estArrShortDate)} 抵達</div>`
         : "";
 
-    const terminal = (live && live.terminal) || (flight.depAirportCode === "TPE" ? "T1 第一航廈" : "成田 T2");
+    const terminal =
+      (live && live.terminal) ||
+      (flight.depAirportCode === "TPE" ? "桃機 T1 ➔ 成田 T2" : "成田 T2 ➔ 桃機 T1");
     const gateLabel =
       (live && live.gateLabel) ||
-      (flight.depAirportCode === "TPE" ? "桃園出發登機門" : "桃園抵達機門");
+      (flight.depAirportCode === "TPE" ? "桃園出發登機門" : "成田出發登機門");
     const gateTooltip =
-      flight.depAirportCode === "TPE"
+      (live && live.gateTooltip) ||
+      (flight.depAirportCode === "TPE"
         ? "桃園國際機場出境登機門"
-        : "桃園國際機場入境停靠機門（成田出發登機門請依成田機場現場看板為準）";
+        : "東京成田國際機場出境登機門（請併同現場看板確認）");
     const gate = (live && live.gate) || "待公布";
     const cbLabel =
       (live && live.counterOrBaggageLabel) ||
-      (flight.depAirportCode === "TPE" ? "桃園報到櫃台" : "桃機行李轉盤");
+      (flight.depAirportCode === "TPE" ? "桃園報到櫃台" : "成田報到櫃台");
     const cbVal =
-      (live && live.counterOrBaggageVal) || (flight.depAirportCode === "TPE" ? "5 號櫃台" : "待公布");
-    const aircraft = (live && live.aircraft) || "星宇客機";
+      (live && live.counterOrBaggageVal) ||
+      (flight.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布");
+    const fourthCellLabel =
+      (live && live.fourthCellLabel) ||
+      (flight.depAirportCode === "TPE" ? "成田抵達 / 機型" : "桃機行李轉盤");
+    const fourthCellVal =
+      (live && live.fourthCellVal) ||
+      (flight.depAirportCode === "TPE" ? "星宇客機" : "待公布");
 
     const phaseDesc = describeFlightSchedulePhase(flight, dateCtx.now);
     let telemetryLine = escapeHtml(phaseDesc);
@@ -4395,9 +4531,17 @@
         live.adsb.altitudeM != null ? `｜高度 ${live.adsb.altitudeM.toLocaleString()} m` : ""
       }${live.adsb.speedKmh != null ? `｜地速 ${live.adsb.speedKmh} km/h` : ""}`;
     } else if (live && live.isDemoSample) {
+      const demoSourceDesc =
+        live.hasDepLeg && live.hasArrLeg
+          ? "桃園機場與東京成田機場雙端真實"
+          : live.hasDepLeg && flight.depAirportCode === "NRT"
+          ? "東京成田機場真實"
+          : "機場真實";
       telemetryLine = `🧪 <strong>日期預覽模式：</strong>因尚未到達 ${escapeHtml(
         flight.flightDate
-      )}，目前畫面示範顯示今日桃園機場真實 <strong>${escapeHtml(flight.flightCode)}</strong> 即時看板資料。`;
+      )}，目前畫面示範顯示近期${demoSourceDesc} <strong>${escapeHtml(
+        flight.flightCode
+      )}</strong> 即時看板資料。`;
     }
 
     const pubAt =
@@ -4456,10 +4600,14 @@
 
     const googleUrl = getGoogleFlightStatusUrl(flight);
     const starluxUrl = "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status";
-    const airportUrl =
+    const tpeBoardUrl =
       flight.depAirportCode === "TPE"
         ? "https://www.taoyuan-airport.com/flight_depart"
         : "https://www.taoyuan-airport.com/flight_arrival";
+    const nrtBoardUrl =
+      flight.depAirportCode === "NRT"
+        ? "https://www.narita-airport.jp/zh-tc/flight/dep-search/"
+        : "https://www.narita-airport.jp/zh-tc/flight/arr-search/";
 
     return `
       <div class="fids-board">
@@ -4512,8 +4660,8 @@
               <span class="fids-cell-val" title="${escapeHtml(cbVal)}">${escapeHtml(cbVal)}</span>
             </div>
             <div class="fids-cell">
-              <span class="fids-cell-label">機型</span>
-              <span class="fids-cell-val" title="${escapeHtml(aircraft)}">${escapeHtml(aircraft)}</span>
+              <span class="fids-cell-label">${escapeHtml(fourthCellLabel)}</span>
+              <span class="fids-cell-val" title="${escapeHtml(fourthCellVal)}">${escapeHtml(fourthCellVal)}</span>
             </div>
           </div>
 
@@ -4528,8 +4676,11 @@
             <a class="fids-backup-link" href="${starluxUrl}" target="_blank" rel="noopener noreferrer">
               ✈️ 星宇官網
             </a>
-            <a class="fids-backup-link" href="${airportUrl}" target="_blank" rel="noopener noreferrer">
+            <a class="fids-backup-link" href="${tpeBoardUrl}" target="_blank" rel="noopener noreferrer">
               🏢 桃機看板
+            </a>
+            <a class="fids-backup-link" href="${nrtBoardUrl}" target="_blank" rel="noopener noreferrer">
+              🗾 成田看板
             </a>
           </div>
 
