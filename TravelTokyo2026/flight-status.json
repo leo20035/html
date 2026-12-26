@@ -1,18 +1,18 @@
 {
-  "updatedAt": "2026-12-26T07:49:27Z",
-  "officialPublishedAt": "2026-12-26T07:43:12Z",
+  "updatedAt": "2026-12-26T14:29:32Z",
+  "officialPublishedAt": "2026-12-26T14:23:12Z",
   "syncedFromOfficial": true,
   "source": "桃園國際機場 (TPE) ＋ 東京成田國際機場 (NRT) 官方即時航班雙源同步",
   "airports": {
     "TPE": {
       "ok": true,
-      "syncedAt": "2026-12-26T07:49:25Z",
-      "officialPublishedAt": "2026-12-26T07:43:12Z",
+      "syncedAt": "2026-12-26T14:29:31Z",
+      "officialPublishedAt": "2026-12-26T14:23:12Z",
       "source": "桃園國際機場官方即時航班資料 (a_flight_v4.txt)"
     },
     "NRT": {
       "ok": true,
-      "syncedAt": "2026-12-26T07:49:27Z",
+      "syncedAt": "2026-12-26T14:29:32Z",
       "officialPublishedAt": null,
       "source": "東京成田國際機場官方即時航班資料 (narita-airport.jp)"
     }
@@ -26,12 +26,12 @@
       "schedDateIso": "2026-12-26",
       "schedClock": "15:00",
       "estDateIso": "2026-12-26",
-      "estClock": "15:00",
-      "statusRaw": "準時ON TIME",
+      "estClock": "15:43",
+      "statusRaw": "出發DEPARTED",
       "aircraft": "A350-100",
       "baggage": "",
       "counter": "6",
-      "lobby": "",
+      "lobby": "到達大廳B",
       "depAirportCode": "TPE",
       "arrAirportCode": "NRT",
       "depLeg": {
@@ -48,11 +48,11 @@
         "schedDateIso": "2026-12-26",
         "schedClock": "15:00",
         "estDateIso": "2026-12-26",
-        "estClock": "15:00",
-        "statusRaw": "準時ON TIME",
+        "estClock": "15:43",
+        "statusRaw": "出發DEPARTED",
         "aircraft": "A350-100",
-        "officialPublishedAt": "2026-12-26T07:43:12Z",
-        "syncedAt": "2026-12-26T07:49:25Z",
+        "officialPublishedAt": "2026-12-26T14:23:12Z",
+        "syncedAt": "2026-12-26T14:29:31Z",
         "sourceName": "桃園國際機場官方即時航班 (TPE)"
       },
       "arrLeg": {
@@ -65,15 +65,15 @@
         "gate": "75",
         "counter": "",
         "baggage": "",
-        "lobby": "",
+        "lobby": "到達大廳B",
         "schedDateIso": "2026-12-26",
         "schedClock": "19:00",
         "estDateIso": "2026-12-26",
-        "estClock": "19:00",
-        "statusRaw": "",
+        "estClock": "19:19",
+        "statusRaw": "已經到達",
         "aircraft": "",
         "officialPublishedAt": null,
-        "syncedAt": "2026-12-26T07:49:26Z",
+        "syncedAt": "2026-12-26T14:29:31Z",
         "sourceName": "東京成田機場官方即時航班 (NRT)"
       }
     },
@@ -88,7 +88,7 @@
       "estClock": "13:58",
       "statusRaw": "已起飛",
       "aircraft": "A350-100",
-      "baggage": "01",
+      "baggage": "03",
       "counter": "Q",
       "lobby": "",
       "depAirportCode": "NRT",
@@ -111,7 +111,7 @@
         "statusRaw": "已起飛",
         "aircraft": "",
         "officialPublishedAt": null,
-        "syncedAt": "2026-12-26T07:49:27Z",
+        "syncedAt": "2026-12-26T14:29:32Z",
         "sourceName": "東京成田機場官方即時航班 (NRT)"
       },
       "arrLeg": {
@@ -123,16 +123,16 @@
         "terminalShort": "T1",
         "gate": "A7",
         "counter": "",
-        "baggage": "01",
+        "baggage": "03",
         "lobby": "",
         "schedDateIso": "2026-12-26",
         "schedClock": "16:50",
         "estDateIso": "2026-12-26",
-        "estClock": "16:58",
-        "statusRaw": "準時ON TIME",
+        "estClock": "17:38",
+        "statusRaw": "已到ARRIVED",
         "aircraft": "A350-100",
-        "officialPublishedAt": "2026-12-26T07:43:12Z",
-        "syncedAt": "2026-12-26T07:49:25Z",
+        "officialPublishedAt": "2026-12-26T14:23:12Z",
+        "syncedAt": "2026-12-26T14:29:31Z",
         "sourceName": "桃園國際機場官方即時航班 (TPE)"
       }
     }
