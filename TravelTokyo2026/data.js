@@ -1,9 +1,29 @@
-// 關東五溫泉巡禮深度八日 (2026/12/19 - 12/26) 完整旅遊地圖資料
+// 關東五溫泉巡禮深度八日 (2026/12/19 - 12/26) 完整旅遊地圖資料（通用多行程架構資料檔）
 window.TRAVEL_DATA = {
   tripInfo: {
+    tripId: "travelTokyo2026",
+    groupCode: "26jtd19jxs",
     title: "三零深度東京旅遊｜關東五溫泉巡禮深度八日",
+    headerTitle: "關東五溫泉巡禮深度八日｜互動旅遊地圖",
+    brandIcon: "🗾",
+    destinationRegionName: "日本",
+    defaultSubRegionName: "關東地區",
+    homeAirportCodes: ["TPE", "TSA", "KHH", "RMQ"],
+    preferredStoreBrands: [
+      "7-Eleven (セブン-イレブン)",
+      "FamilyMart (ファミリーマート)",
+      "Lawson (ローソン)",
+      "大型超市 (AEON / Life / MaxValu)"
+    ],
     subtitle: "世界遺產日光・偕樂園・伊香保・輕井澤・箱根富士五湖・西湖里根場・三島大吊橋",
     dateRange: "2026/12/19 (六) ～ 2026/12/26 (六)",
+    tipsTitle: "♨️ 日本泡溫泉與搭機貼心須知",
+    tips: [
+      "入池前請先在座位淋浴區將身體洗淨，全裸入湯（毛巾請勿浸入溫泉池內）。",
+      "空腹、剛用完餐或飲酒後請勿立即泡湯；單次浸泡建議以 15 分鐘內為宜。",
+      "有刺青／紋身者依日本大眾浴場規定通常無法進入大浴場。",
+      "自 2026/4/8 起民航局規定每人限隨身攜帶最多 2 顆行動電源（禁止託運），且航程中全程禁止使用與充電。"
+    ],
     leader: {
       maskedOfficialHint: "🔒 官方行程按鈕已隱藏（請由下方「領隊與緊急聯絡資訊」點選眼睛輸入密碼一併顯示）",
       maskedName: "● ● ●（點選右上眼睛輸入密碼顯示）",
@@ -19,6 +39,7 @@ window.TRAVEL_DATA = {
     meetup: {
       time: "2026/12/19 (六) 12:30",
       location: "桃園國際機場 第一航廈 星宇航空 5 號櫃台",
+      defaultDepCounterHint: "星宇 5 號櫃台",
       maskedEscortLine: "第一航廈 09●●-●●●-●●●（緊急調度 09●●-●●●-●●●）"
     },
     flights: [
@@ -26,6 +47,7 @@ window.TRAVEL_DATA = {
         id: "flight-jx804",
         type: "去程",
         airline: "星宇航空",
+        airlineStatusUrl: "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status",
         flightCode: "JX804",
         icaoCallsign: "SJX804",
         flightNo: "星宇航空 JX804",
@@ -36,15 +58,20 @@ window.TRAVEL_DATA = {
         depTime: "2026/12/19 (六) 15:00",
         depAirport: "桃園國際機場 (TPE T1)",
         depAirportCode: "TPE",
+        depCity: "台北桃園",
+        depTerminalDefault: "T1",
         arrTime: "2026/12/19 (六) 19:00",
         arrAirport: "東京成田機場 (NRT T2)",
         arrAirportCode: "NRT",
+        arrCity: "東京成田",
+        arrTerminalDefault: "T2",
         duration: "3 小時 00 分"
       },
       {
         id: "flight-jx801",
         type: "回程",
         airline: "星宇航空",
+        airlineStatusUrl: "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status",
         flightCode: "JX801",
         icaoCallsign: "SJX801",
         flightNo: "星宇航空 JX801",
@@ -55,9 +82,13 @@ window.TRAVEL_DATA = {
         depTime: "2026/12/26 (六) 13:40",
         depAirport: "東京成田機場 (NRT T2)",
         depAirportCode: "NRT",
+        depCity: "東京成田",
+        depTerminalDefault: "T2",
         arrTime: "2026/12/26 (六) 16:45",
         arrAirport: "桃園國際機場 (TPE T1)",
         arrAirportCode: "TPE",
+        arrCity: "台北桃園",
+        arrTerminalDefault: "T1",
         duration: "4 小時 05 分"
       }
     ]

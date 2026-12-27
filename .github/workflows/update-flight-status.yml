@@ -1,4 +1,4 @@
-name: Update Dual-Airport Flight Status (TPE Taoyuan + NRT Narita)
+name: Update Universal Flight Status (International FR24/FlightAware + Airport FIDS)
 
 on:
   workflow_dispatch:
@@ -9,9 +9,14 @@ on:
     paths:
       - ".github/workflows/update-flight-status.yml"
       - ".github/scripts/**"
+      - "*/data.js"
   schedule:
-    # 僅於去程 (12/18~12/20) 與回程 (12/25~12/27) 對應 UTC 日期每 15 分鐘同步一次，避開非航班日
-    - cron: "*/15 * 17-20,24-27 12 *"
+    # 每 5 分鐘喚醒檢查一次；腳本會先在本地毫秒級檢查各航班是否處於 [起飛前 12h ～ 降落後 12h]：
+    # - 非追蹤期：0 外部請求立即結束
+    # - 適度追蹤（起飛前 12~5h、降落後 3~12h）：每 30 分鐘同步一次
+    # - 密集追蹤（起飛前 5~2h、降落後 1~3h）：每 15 分鐘同步一次
+    # - 即時追蹤（起飛前 2h ～ 降落後 1h）：每 5 分鐘同步一次
+    - cron: "*/5 * * * *"
 
 permissions:
   contents: write
@@ -27,21 +32,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Sync Taoyuan (TPE) & Narita (NRT) Official FIDS Providers
+      - name: Sync International (FR24 / FlightAware / ADS-B) & Airport FIDS Providers
+        env:
+          FR24_API_TOKEN: ${{ secrets.FR24_API_TOKEN }}
+          FLIGHTAWARE_API_KEY: ${{ secrets.FLIGHTAWARE_API_KEY }}
         run: python3 .github/scripts/sync_flights.py
 
       - name: Commit updated flight-status.json if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -f "TravelTokyo2026/flight-status.json" ]; then
-            git add -- "TravelTokyo2026/flight-status.json"
-          elif [ -f "flight-status.json" ]; then
-            git add -- "flight-status.json"
-          else
-            echo "Error: flight-status.json not found in expected output path" >&2
-            exit 1
-          fi
+          git add -- "*/flight-status.json" "flight-status.json" 2>/dev/null || true
           if ! git diff --staged --quiet; then
             git commit -m "chore: auto-update live flight status JSON"
             BRANCH="${GITHUB_REF_NAME:-main}"

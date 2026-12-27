@@ -177,9 +177,17 @@
     return {};
   }
 
+  function getBoardUrl(direction) {
+    return String(direction || "D").toUpperCase() === "A"
+      ? "https://www.taoyuan-airport.com/flight_arrival"
+      : "https://www.taoyuan-airport.com/flight_depart";
+  }
+
   reg.registerProvider("TPE", {
     airportCode: "TPE",
     airportName: "桃園國際機場",
+    shortBoardLabel: "桃機看板",
+    getBoardUrl,
     parseCsv,
     fetchLegs
   });

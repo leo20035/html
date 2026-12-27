@@ -369,9 +369,17 @@
     return out;
   }
 
+  function getBoardUrl(direction) {
+    return String(direction || "D").toUpperCase() === "A"
+      ? "https://www.narita-airport.jp/zh-tc/flight/arr-search/"
+      : "https://www.narita-airport.jp/zh-tc/flight/dep-search/";
+  }
+
   reg.registerProvider("NRT", {
     airportCode: "NRT",
     airportName: "東京成田國際機場",
+    shortBoardLabel: "成田看板",
+    getBoardUrl,
     buildSearchUrl,
     extractNaritaGateDisplay,
     parseSearchJson,

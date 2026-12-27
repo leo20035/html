@@ -1772,10 +1772,10 @@ html, body {
 
 .fids-topbar {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   background: linear-gradient(90deg, #1e293b 0%, #1e3a8a 100%);
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
   flex-wrap: wrap;
@@ -1784,6 +1784,7 @@ html, body {
 .fids-flight-id {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 13.5px;
   font-weight: 800;
@@ -1794,21 +1795,52 @@ html, body {
 .fids-window-tag {
   font-size: 10.5px;
   font-weight: 700;
-  padding: 1px 7px;
+  padding: 2px 7px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.16);
   color: #bae6fd;
+  white-space: normal;
+  line-height: 1.3;
 }
 
 .fids-status-badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
-  border-radius: 999px;
+  padding: 4px 10px;
+  border-radius: 10px;
   font-size: 11.5px;
   font-weight: 800;
   letter-spacing: 0.02em;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.35;
+  max-width: 100%;
+}
+
+.fids-tier-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 5px 12px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #bae6fd;
+  background: rgba(14, 116, 144, 0.22);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  line-height: 1.35;
+}
+
+.fids-tier-strip.realtime {
+  background: rgba(220, 38, 38, 0.22);
+  color: #fecaca;
+}
+
+.fids-tier-strip.intensive {
+  background: rgba(217, 119, 6, 0.22);
+  color: #fde68a;
 }
 
 .fids-status-badge.ontime {
@@ -2024,36 +2056,42 @@ html, body {
 
 .fids-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
-  padding: 7px 8px;
+  padding: 8px 10px;
 }
 
 .fids-cell {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
+  padding: 2px 0;
 }
 
 .fids-cell-label {
-  font-size: 10px;
+  font-size: 10.5px;
   color: #94a3b8;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+  line-height: 1.3;
 }
 
 .fids-cell-val {
   font-size: 12.5px;
   font-weight: 800;
   color: #fde047;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.38;
 }
 
 .fids-cell-val.is-demo-val {
@@ -2063,7 +2101,8 @@ html, body {
   overflow: visible;
   text-overflow: clip;
   overflow-wrap: anywhere;
-  line-height: 1.3;
+  word-break: break-word;
+  line-height: 1.38;
 }
 
 .fids-telemetry-bar {
@@ -2072,20 +2111,25 @@ html, body {
   background: rgba(15, 23, 42, 0.65);
   border: 1px solid rgba(148, 163, 184, 0.2);
   border-radius: 7px;
-  padding: 6px 9px;
-  line-height: 1.45;
+  padding: 7px 10px;
+  line-height: 1.5;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .fids-footer {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
-  padding-top: 4px;
+  padding-top: 6px;
   border-top: 1px dashed rgba(148, 163, 184, 0.22);
   font-size: 10.5px;
   color: #94a3b8;
+  line-height: 1.45;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .fids-refresh-btn {
@@ -2159,55 +2203,158 @@ html, body {
   animation: pulseDot 1.6s infinite;
 }
 
+/* Desktop Full-Itinerary Mode + Mobile 3-Mode View Switcher */
+.main-workspace.mode-itinerary .sidebar-panel {
+  width: 100%;
+  max-width: 100%;
+  flex: 1 1 auto;
+  border-right: none;
+}
+
+.main-workspace.mode-itinerary .map-section {
+  display: none;
+}
+
+@media (min-width: 861px) {
+  .main-workspace.mode-itinerary .sidebar-scroll-body,
+  .main-workspace.mode-itinerary .controls-section {
+    max-width: 960px;
+    width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+  }
+}
+
+.mobile-mode-bar {
+  display: none;
+}
+
+.mobile-filter-collapse-btn {
+  display: none;
+}
+
+.controls-section.filters-collapsed .collapsible-filter-drawer {
+  display: none;
+}
+
+.place-map-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+  flex-shrink: 0;
+}
+
+.place-map-jump-btn:hover {
+  background: #dbeafe;
+}
+
+.store-brand-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 6px 0 8px;
+}
+
+.store-brand-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+
 /* Mobile View Switcher Button */
 .mobile-view-toggle {
   display: none;
 }
 
-/* ==================== Responsive Mobile Layout ==================== */
+/* ==================== Responsive Mobile-First Layout ==================== */
 @media (max-width: 860px) {
   .app-header {
     flex-wrap: wrap;
-    padding: 8px 12px;
-    gap: 8px;
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+    font-size: 17px;
   }
 
   .brand-titles h1 {
-    font-size: 14.5px;
+    font-size: 13.5px;
+    line-height: 1.25;
+  }
+
+  .brand-meta {
+    font-size: 11px;
   }
 
   .header-actions {
     width: 100%;
-    justify-content: space-between;
+    justify-content: flex-start;
     overflow-x: auto;
+    gap: 5px;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #toggleFullItineraryHeaderBtn,
+  #toggleMenuHeaderBtn {
+    display: none;
   }
 
   .gps-status-pill {
-    font-size: 11px;
-    padding: 4px 8px;
+    font-size: 10.5px;
+    padding: 3px 8px;
+    flex-shrink: 0;
   }
 
   .header-btn {
-    padding: 5px 9px;
-    font-size: 11.5px;
+    padding: 4px 8px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .mobile-filter-collapse-btn {
+    display: inline-flex;
+  }
+
+  .hide-menu-inline-btn {
+    display: none;
   }
 
   .main-workspace {
     flex-direction: column-reverse;
+    min-height: 0;
   }
 
+  /* 1. 圖＋行程（上下分屏對照） */
   .sidebar-panel {
     width: 100%;
-    height: 50%;
+    height: 56%;
     border-right: none;
     border-top: 2px solid #cbd5e1;
-    transition: height 0.22s ease;
+    transition: height 0.2s ease;
   }
 
   .map-section {
-    height: 50%;
+    height: 44%;
     flex: none;
-    transition: height 0.22s ease;
+    transition: height 0.2s ease;
   }
 
   .main-workspace.map-expanded .map-section {
@@ -2218,12 +2365,37 @@ html, body {
     height: 26%;
   }
 
+  /* 2. 全行程模式（手機預設主畫面：100% 滿版清晰閱讀行程、天氣、飯店超商與航班） */
+  .main-workspace.mode-itinerary .sidebar-panel {
+    height: 100%;
+    border-top: none;
+  }
+
+  .main-workspace.mode-itinerary .map-section {
+    display: none;
+    height: 0;
+  }
+
+  /* 3. 全地圖模式（100% 滿版地圖） */
+  .main-workspace.mode-map .sidebar-panel,
+  .main-workspace.menu-hidden .sidebar-panel {
+    display: none;
+    height: 0;
+  }
+
+  .main-workspace.mode-map .map-section,
+  .main-workspace.menu-hidden .map-section {
+    display: block;
+    height: 100%;
+  }
+
   .controls-section {
-    padding: 8px 10px 6px;
+    padding: 7px 10px 6px;
   }
 
   .day-tabs-label {
     margin-bottom: 4px;
+    font-size: 11.5px;
   }
 
   .quick-jump-row {
@@ -2249,7 +2421,7 @@ html, body {
   }
 
   .places-list {
-    padding: 7px 10px 28px;
+    padding: 7px 10px 24px;
   }
 
   .map-legend {
@@ -2274,7 +2446,52 @@ html, body {
     border-radius: 8px;
   }
 
+  .menu-toggle-fab {
+    display: none;
+  }
+
   .mobile-view-toggle {
-    display: inline-flex;
+    display: none;
+  }
+
+  /* Sticky Bottom 3-Mode Tab Bar on Mobile */
+  .mobile-mode-bar {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+    background: #0f172a;
+    border-top: 1px solid #334155;
+    flex-shrink: 0;
+    z-index: 1500;
+  }
+
+  .mobile-mode-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 8px 6px;
+    border-radius: 9px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(255, 255, 255, 0.07);
+    color: #cbd5e1;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.16s ease;
+  }
+
+  .mobile-mode-btn .mode-icon {
+    font-size: 14px;
+    line-height: 1;
+  }
+
+  .mobile-mode-btn.active {
+    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+    border-color: #60a5fa;
+    color: #ffffff;
+    box-shadow: 0 2px 8px rgba(37, 99, 235, 0.4);
   }
 }

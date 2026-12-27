@@ -2,9 +2,10 @@
   "use strict";
 
   const DATA = window.TRAVEL_DATA;
+  const TRIP_ID = (DATA && DATA.tripInfo && DATA.tripInfo.tripId) || "travelTokyo2026";
   const LOCATION_UPDATE_INTERVAL_MS = 60000; // 每 60 秒自動更新一次定位
-  const WALK_ROUTE_STORAGE_KEY = "travelTokyo2026_walkRoutes_v1";
-  const WEATHER_STORAGE_KEY = "travelTokyo2026_weather_v1";
+  const WALK_ROUTE_STORAGE_KEY = `${TRIP_ID}_walkRoutes_v1`;
+  const WEATHER_STORAGE_KEY = `${TRIP_ID}_weather_v1`;
   const HOTEL_ROUTE_CACHE_TTL_MS = 14 * 24 * 3600 * 1000; // 飯店步行路線 localStorage 快取效期 14 天
   const USER_ROUTE_CACHE_TTL_MS = 2 * 3600 * 1000;        // 目前位置步行路線快取效期 2 小時
   const ROUTE_RETRY_BACKOFF_MS = [30000, 60000, 120000];  // 失敗指數退避重試：30s -> 60s -> 120s
@@ -14,16 +15,192 @@
   const USER_ROUTE_CACHE_MAX_ENTRIES = 60;
   const GLOBAL_ROUTE_MIN_INTERVAL_MS = 900;               // 全域單一路徑請求最小間隔（飯店＋目前位置＋手動重試共用節流）
 
+  function detectStoreBrandAndCategory(rawName, rawBrand, explicitCategory) {
+    const text = `${rawBrand || ""} ${rawName || ""}`;
+    const upper = text.toUpperCase();
+    if (
+      upper.indexOf("7-ELEVEN") !== -1 ||
+      upper.indexOf("7-11") !== -1 ||
+      upper.indexOf("SEVEN-ELEVEN") !== -1 ||
+      text.indexOf("セブン") !== -1
+    ) {
+      return { category: explicitCategory || "cvs", brand: rawBrand || "7-Eleven" };
+    }
+    if (
+      upper.indexOf("FAMILYMART") !== -1 ||
+      upper.indexOf("FAMILY MART") !== -1 ||
+      text.indexOf("ファミリーマート") !== -1 ||
+      text.indexOf("全家") !== -1
+    ) {
+      return { category: explicitCategory || "cvs", brand: rawBrand || "FamilyMart" };
+    }
+    if (upper.indexOf("LAWSON") !== -1 || text.indexOf("ローソン") !== -1) {
+      return { category: explicitCategory || "cvs", brand: rawBrand || "Lawson" };
+    }
+    if (
+      upper.indexOf("MINISTOP") !== -1 ||
+      text.indexOf("ミニストップ") !== -1 ||
+      upper.indexOf("SEICOMART") !== -1 ||
+      text.indexOf("セイコーマート") !== -1 ||
+      upper.indexOf("NEWDAYS") !== -1
+    ) {
+      return { category: explicitCategory || "cvs", brand: rawBrand || "便利超商" };
+    }
+    if (
+      upper.indexOf("AEON") !== -1 ||
+      text.indexOf("イオン") !== -1 ||
+      upper.indexOf("MAXVALU") !== -1 ||
+      text.indexOf("マックスバリュ") !== -1 ||
+      upper.indexOf("LIFE") !== -1 ||
+      text.indexOf("ライフ") !== -1 ||
+      text.indexOf("成城石井") !== -1 ||
+      text.indexOf("業務スーパー") !== -1 ||
+      text.indexOf("イトーヨーカドー") !== -1 ||
+      text.indexOf("ドン・キホーテ") !== -1 ||
+      upper.indexOf("SUPERMARKET") !== -1 ||
+      text.indexOf("超市") !== -1
+    ) {
+      return { category: explicitCategory || "supermarket", brand: rawBrand || "大型超市" };
+    }
+    return null;
+  }
+
+  // 通用多行程自動正規化引擎：未來提供新行程資料時，自動識別航班、機場、飯店、景點與周邊超商／超市配對
+  function normalizeUniversalTravelData(travelData) {
+    if (!travelData || typeof travelData !== "object") return;
+    const info = (travelData.tripInfo = travelData.tripInfo || {});
+    const days = (travelData.days = Array.isArray(travelData.days) ? travelData.days : []);
+    const places = (travelData.places = Array.isArray(travelData.places) ? travelData.places : []);
+    const hotelIdsFromDays = new Set(days.map((d) => d && d.hotelId).filter(Boolean));
+    const regUtils =
+      (window.AirportFidsRegistry && window.AirportFidsRegistry.utils) || null;
+
+    places.forEach((p, idx) => {
+      if (!p || typeof p !== "object") return;
+      if (!p.id) p.id = `place-${idx + 1}`;
+      const storeDetected = detectStoreBrandAndCategory(p.name, p.brand, p.category);
+      if (!p.category) {
+        const nm = `${p.name || ""} ${p.subName || ""}`;
+        const up = nm.toUpperCase();
+        if (storeDetected) {
+          p.category = storeDetected.category;
+          if (!p.brand) p.brand = storeDetected.brand;
+        } else if (
+          (p.code && String(p.code).trim().length === 3) ||
+          up.indexOf("AIRPORT") !== -1 ||
+          nm.indexOf("機場") !== -1 ||
+          nm.indexOf("空港") !== -1
+        ) {
+          p.category = "airport";
+        } else if (
+          hotelIdsFromDays.has(p.id) ||
+          up.indexOf("HOTEL") !== -1 ||
+          up.indexOf("RESORT") !== -1 ||
+          up.indexOf("MARRIOTT") !== -1 ||
+          up.indexOf("MYSTAYS") !== -1 ||
+          nm.indexOf("飯店") !== -1 ||
+          nm.indexOf("ホテル") !== -1 ||
+          nm.indexOf("旅館") !== -1 ||
+          nm.indexOf("溫泉宿") !== -1
+        ) {
+          p.category = "hotel";
+        } else {
+          p.category = "spot";
+        }
+      } else if (storeDetected && !p.brand) {
+        p.brand = storeDetected.brand;
+      }
+
+      if (!Array.isArray(p.days) || p.days.length === 0) {
+        p.days = [p.primaryDay || 1];
+      }
+      if (!p.primaryDay) {
+        p.primaryDay = p.days[0] || 1;
+      }
+    });
+
+    // 自動為未指定 hotelId 之超商／超市配對距離最近（3.5 公里內）的住宿飯店
+    const hotels = places.filter((p) => p.category === "hotel");
+    if (hotels.length > 0) {
+      places.forEach((p) => {
+        if ((p.category === "cvs" || p.category === "supermarket") && !p.hotelId) {
+          let bestHotel = null;
+          let bestMeters = Infinity;
+          hotels.forEach((h) => {
+            const R = 6371000;
+            const dLat = ((h.lat - p.lat) * Math.PI) / 180;
+            const dLng = ((h.lng - p.lng) * Math.PI) / 180;
+            const a =
+              Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+              Math.cos((p.lat * Math.PI) / 180) *
+                Math.cos((h.lat * Math.PI) / 180) *
+                Math.sin(dLng / 2) *
+                Math.sin(dLng / 2);
+            const dist = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+            if (dist < bestMeters) {
+              bestMeters = dist;
+              bestHotel = h;
+            }
+          });
+          if (bestHotel && bestMeters <= 3500) {
+            p.hotelId = bestHotel.id;
+            if (!p.days || p.days.length === 0) p.days = bestHotel.days.slice();
+            if (!p.primaryDay) p.primaryDay = bestHotel.primaryDay;
+          }
+        }
+      });
+    }
+
+    // 自動補齊航班國際 ICAO 呼號、起降城市名稱與機場座標
+    const airportPlacesByCode = new Map();
+    places
+      .filter((p) => p.category === "airport" && p.code)
+      .forEach((p) => airportPlacesByCode.set(String(p.code).toUpperCase(), p));
+
+    (info.flights || []).forEach((f, idx) => {
+      if (!f || typeof f !== "object") return;
+      if (!f.id) f.id = `flight-${idx + 1}`;
+      const depCode = String(f.depAirportCode || "").toUpperCase();
+      const arrCode = String(f.arrAirportCode || "").toUpperCase();
+      f.depAirportCode = depCode;
+      f.arrAirportCode = arrCode;
+      if (!f.flightDate && f.depIso && f.depIso.length >= 10) {
+        f.flightDate = f.depIso.slice(0, 10);
+      }
+      if (regUtils) {
+        f.icaoCallsign = regUtils.deriveIcaoCallsign(f.flightCode, f.icaoCallsign);
+        const depMeta = regUtils.getAirportMeta(depCode);
+        const arrMeta = regUtils.getAirportMeta(arrCode);
+        const depPlace = airportPlacesByCode.get(depCode);
+        const arrPlace = airportPlacesByCode.get(arrCode);
+        if (!f.depCity) f.depCity = (depMeta && depMeta.city) || depCode;
+        if (!f.arrCity) f.arrCity = (arrMeta && arrMeta.city) || arrCode;
+        if (typeof f.depLat !== "number") {
+          f.depLat = depPlace ? depPlace.lat : depMeta ? depMeta.lat : null;
+          f.depLng = depPlace ? depPlace.lng : depMeta ? depMeta.lng : null;
+        }
+        if (typeof f.arrLat !== "number") {
+          f.arrLat = arrPlace ? arrPlace.lat : arrMeta ? arrMeta.lat : null;
+          f.arrLng = arrPlace ? arrPlace.lng : arrMeta ? arrMeta.lng : null;
+        }
+      }
+    });
+  }
+
+  normalizeUniversalTravelData(DATA);
+
   // ==================== Application State ====================
   const state = {
-    selectedDay: "all",       // "all" | 1..8
+    selectedDay: "all",       // "all" | 1..N
     selectedCategory: "all",  // "all" | "hotel" | "spot" | "store" | "airport"
     selectedPlaceId: null,
     mapFlyToken: 0,
     syncMapFilter: true,
+    viewMode: "split",        // "itinerary" (全行程) | "split" (圖+行程) | "map" (全地圖)
+    mobileFiltersCollapsed: false,
     menuHidden: false,        // true = 純顯示地圖（隱藏選單）
     todayIso: null,           // YYYY-MM-DD (進網頁當下日期)
-    todayTripDay: null,       // 若處於旅遊期間 12/19~12/26 則為 1..8，否則為 null
+    todayTripDay: null,       // 若處於旅遊期間則為 1..N，否則為 null
 
     // Live Flight Status State
     liveFlightData: {},       // keyed by flight.id -> parsed live status object
@@ -93,17 +270,57 @@
     }
   );
 
+  const homeAirportSet = new Set(
+    (
+      (DATA.tripInfo && Array.isArray(DATA.tripInfo.homeAirportCodes) && DATA.tripInfo.homeAirportCodes) || [
+        (DATA.tripInfo &&
+          Array.isArray(DATA.tripInfo.flights) &&
+          DATA.tripInfo.flights[0] &&
+          DATA.tripInfo.flights[0].depAirportCode) ||
+          "TPE"
+      ]
+    ).map((c) => String(c || "").toUpperCase())
+  );
+
+  // 通用目的地行程地點判斷（自動排除出發國母港機場，適用於全球任何國家／緯度行程，不再硬編碼 lat > 30）
+  function isDestinationItineraryPlace(place) {
+    if (!place) return false;
+    if (place.category === "airport" && place.code) {
+      return !homeAirportSet.has(String(place.code).toUpperCase());
+    }
+    return true;
+  }
+
+  function getInitialDestinationCenter() {
+    const destList = DATA.places.filter(isDestinationItineraryPlace);
+    const pool = destList.length > 0 ? destList : DATA.places;
+    if (!pool || pool.length === 0) return [35.68, 139.76];
+    let sumLat = 0;
+    let sumLng = 0;
+    pool.forEach((p) => {
+      sumLat += p.lat;
+      sumLng += p.lng;
+    });
+    return [sumLat / pool.length, sumLng / pool.length];
+  }
+
   const map = L.map("map", {
-    center: [35.85, 139.35],
+    center: getInitialDestinationCenter(),
     zoom: 8,
     layers: [osmJapanLayer],
     zoomControl: false
   });
 
+  // 使用者手動拖曳地圖時，立即取消任何尚未完成的單次定位飛行請求，確保視角絕不被拉回
+  map.on("dragstart", () => {
+    state.mapFlyToken++;
+    state.pendingFlyOnGpsFix = false;
+  });
+
   L.control.zoom({ position: "topleft" }).addTo(map);
   L.control.layers(
     {
-      "🗺️ 日本漢字街道地圖 (OSM)": osmJapanLayer,
+      "🗺️ 標準街道地圖 (OSM)": osmJapanLayer,
       "🧭 清爽旅遊地圖 (Voyager)": cartoVoyagerLayer,
       "🛰️ 衛星影像地圖 (Esri)": esriSatelliteLayer
     },
@@ -217,10 +434,35 @@
     };
   }
 
-  // 取得目前日本行程日期（固定以 Asia/Tokyo 判定當日行程，支援網址 ?date=YYYY-MM-DD 嚴格驗證日期合法性）
+  // 取得目前行程當地日期與時間（支援 ?datetime=YYYY-MM-DDTHH:mm 精確時間模擬與 ?date=YYYY-MM-DD 日期預覽）
   function getCurrentDateContext() {
     try {
       const params = new URLSearchParams(window.location.search);
+      const dtOverride = params.get("datetime");
+      const dtPattern = new RegExp("^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})$");
+      const dtMatch = dtOverride ? dtOverride.trim().match(dtPattern) : null;
+      if (dtMatch) {
+        const y = Number(dtMatch[1]);
+        const mo = Number(dtMatch[2]);
+        const d = Number(dtMatch[3]);
+        const hh = Number(dtMatch[4]);
+        const mm = Number(dtMatch[5]);
+        const simDt = new Date(y, mo - 1, d, hh, mm, 0, 0);
+        if (
+          !isNaN(simDt.getTime()) &&
+          simDt.getFullYear() === y &&
+          simDt.getMonth() === mo - 1 &&
+          simDt.getDate() === d
+        ) {
+          return {
+            now: simDt,
+            isoDate: `${dtMatch[1]}-${dtMatch[2]}-${dtMatch[3]}`,
+            isSimulated: true,
+            isDateOnlySim: false
+          };
+        }
+      }
+
       const override = params.get("date");
       if (override && /^\d{4}-\d{2}-\d{2}$/.test(override)) {
         const parts = override.split("-").map(Number);
@@ -234,14 +476,13 @@
           now.getSeconds(),
           now.getMilliseconds()
         );
-        // 嚴格檢查曆法日期合法性（避免 2026-02-31 等無效日期溢位）
         if (
           !isNaN(simDate.getTime()) &&
           simDate.getFullYear() === parts[0] &&
           simDate.getMonth() === parts[1] - 1 &&
           simDate.getDate() === parts[2]
         ) {
-          return { now: simDate, isoDate: override, isSimulated: true };
+          return { now: simDate, isoDate: override, isSimulated: true, isDateOnlySim: true };
         }
       }
     } catch (_) {
@@ -249,7 +490,12 @@
     }
     const now = new Date();
     const jst = getZonedDateParts(now, "Asia/Tokyo");
-    return { now, isoDate: `${jst.year}-${jst.month}-${jst.day}`, isSimulated: false };
+    return {
+      now,
+      isoDate: `${jst.year}-${jst.month}-${jst.day}`,
+      isSimulated: false,
+      isDateOnlySim: false
+    };
   }
 
   // 產生點選當下台灣時區（Asia/Taipei）24 小時制時間戳的官方行程說明會連結 (?YYYYMMDDHHmmssfff)，僅於密碼解鎖後取得基底網址
@@ -264,23 +510,142 @@
     return `${cleanBase}?${tpe.year}${tpe.month}${tpe.day}${tpe.hour}${tpe.minute}${tpe.second}${tpe.ms}`;
   }
 
-  // 產生以 Google 為優先來源的即時航班狀態查詢網址
   function getGoogleFlightStatusUrl(flight) {
     const q = `${flight.flightCode} 航班狀態`;
     return `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=zh-TW`;
   }
 
-  // 判斷某航班在指定日期是否處於「前一天、當天、後一天」即時狀態開放期間
-  function getFlightWindowStatus(flight, isoDate) {
-    if (!Array.isArray(flight.statusWindow)) {
-      return { active: false, label: "" };
+  // 來回航班通用「起飛前 12 小時 ～ 降落後 12 小時」五階段智慧追蹤排程：
+  // - 起飛前 12h ～ 起飛前 5h  ：適度追蹤（前端每 20 分鐘／後端每 30 分鐘）
+  // - 起飛前 5h  ～ 起飛前 2h  ：密集追蹤（前端每 5 分鐘／後端每 15 分鐘）
+  // - 起飛前 2h  ～ 降落後 1h  ：即時追蹤（前端每 1 分鐘／後端每 5 分鐘）
+  // - 降落後 1h  ～ 降落後 3h  ：密集追蹤（前端每 5 分鐘／後端每 15 分鐘）
+  // - 降落後 3h  ～ 降落後 12h ：適度追蹤（前端每 20 分鐘／後端每 30 分鐘）
+  // 若航班延誤，有效降落時間（effectiveArrMs）自動隨最新預計降落時間順延，避免錯失延誤資訊。
+  function evaluateFlightTrackingSchedule(flight, dateCtxInput) {
+    const ctx =
+      dateCtxInput && typeof dateCtxInput === "object" && dateCtxInput.now instanceof Date
+        ? dateCtxInput
+        : getCurrentDateContext();
+    const depMs = flight && flight.depIso ? new Date(flight.depIso).getTime() : NaN;
+    const schedArrMs = flight && flight.arrIso ? new Date(flight.arrIso).getTime() : NaN;
+    if (isNaN(depMs) || isNaN(schedArrMs)) {
+      return {
+        active: false,
+        tier: "idle",
+        tierRank: 9,
+        label: "",
+        tierSummary: "",
+        frontendIntervalMs: null,
+        backendIntervalMin: null
+      };
     }
-    const idx = flight.statusWindow.indexOf(isoDate);
-    if (idx === -1) {
-      return { active: false, label: "" };
+
+    const live = flight && state.liveFlightData ? state.liveFlightData[flight.id] : null;
+    const effectiveArrMs =
+      live && live.hasLiveOfficial && typeof live.estArrUtcMs === "number" && live.estArrUtcMs > schedArrMs
+        ? live.estArrUtcMs
+        : schedArrMs;
+
+    const nowMs = ctx.now.getTime();
+    const startModerateMs = depMs - 12 * 3600000;
+    const startIntensiveMs = depMs - 5 * 3600000;
+    const startRealtimeMs = depMs - 2 * 3600000;
+    const endRealtimeMs = effectiveArrMs + 1 * 3600000;
+    const endIntensiveMs = effectiveArrMs + 3 * 3600000;
+    const endModerateMs = effectiveArrMs + 12 * 3600000;
+
+    if (nowMs >= startRealtimeMs && nowMs <= endRealtimeMs) {
+      return {
+        active: true,
+        tier: "realtime",
+        tierRank: 1,
+        label: "即時追蹤",
+        tierSummary: "🔴 即時追蹤（起飛前2h～降落後1h｜每 1 分鐘更新）",
+        frontendIntervalMs: 60 * 1000,
+        backendIntervalMin: 5
+      };
     }
-    const labels = ["航班前一天", "航班當天", "航班後一天"];
-    return { active: true, windowIndex: idx, label: labels[idx] || "航班期間" };
+    if (nowMs >= startIntensiveMs && nowMs < startRealtimeMs) {
+      return {
+        active: true,
+        tier: "intensive",
+        tierRank: 2,
+        label: "起飛前密集追蹤",
+        tierSummary: "🟠 密集追蹤（起飛前5~2h｜每 5 分鐘更新）",
+        frontendIntervalMs: 5 * 60 * 1000,
+        backendIntervalMin: 15
+      };
+    }
+    if (nowMs > endRealtimeMs && nowMs <= endIntensiveMs) {
+      return {
+        active: true,
+        tier: "intensive",
+        tierRank: 2,
+        label: "降落後密集追蹤",
+        tierSummary: "🟠 密集追蹤（降落後1~3h｜每 5 分鐘更新）",
+        frontendIntervalMs: 5 * 60 * 1000,
+        backendIntervalMin: 15
+      };
+    }
+    if (nowMs >= startModerateMs && nowMs < startIntensiveMs) {
+      return {
+        active: true,
+        tier: "moderate",
+        tierRank: 3,
+        label: "起飛前適度追蹤",
+        tierSummary: "🔵 適度追蹤（起飛前12~5h｜每 20 分鐘更新）",
+        frontendIntervalMs: 20 * 60 * 1000,
+        backendIntervalMin: 30
+      };
+    }
+    if (nowMs > endIntensiveMs && nowMs <= endModerateMs) {
+      return {
+        active: true,
+        tier: "moderate",
+        tierRank: 3,
+        label: "降落後適度追蹤",
+        tierSummary: "🔵 適度追蹤（降落後3~12h｜每 20 分鐘更新）",
+        frontendIntervalMs: 20 * 60 * 1000,
+        backendIntervalMin: 30
+      };
+    }
+
+    // 若使用者以 ?date=YYYY-MM-DD 單純指定航班日預覽（未指定小時），確保任何時段測試都能預覽看板
+    if (ctx.isDateOnlySim && ctx.isoDate === flight.flightDate) {
+      return {
+        active: true,
+        tier: "moderate",
+        tierRank: 3,
+        label: "日期預覽",
+        tierSummary: "🧪 日期預覽模式（每 20 分鐘更新）",
+        frontendIntervalMs: 20 * 60 * 1000,
+        backendIntervalMin: 30
+      };
+    }
+
+    const isBefore = nowMs < startModerateMs;
+    const minsUntilStart = isBefore ? Math.max(1, Math.round((startModerateMs - nowMs) / 60000)) : 0;
+    return {
+      active: false,
+      tier: isBefore ? "standby" : "completed",
+      tierRank: 9,
+      label: isBefore ? "待命（起飛前12h啟動）" : "已結束追蹤",
+      tierSummary: isBefore
+        ? `⏳ 將於起飛前 12 小時自動啟動適度追蹤（距啟動約 ${Math.floor(
+            minsUntilStart / 60
+          )} 小時 ${minsUntilStart % 60} 分）`
+        : "✅ 已超過降落後 12 小時追蹤期，背景自動輪詢已停止",
+      frontendIntervalMs: null,
+      backendIntervalMin: null
+    };
+  }
+
+  function getFlightWindowStatus(flight, isoDateOrCtx) {
+    if (isoDateOrCtx && typeof isoDateOrCtx === "object" && isoDateOrCtx.now instanceof Date) {
+      return evaluateFlightTrackingSchedule(flight, isoDateOrCtx);
+    }
+    return evaluateFlightTrackingSchedule(flight, getCurrentDateContext());
   }
 
   // 根據當下時間與表定起降時間推算航班時程階段提示
@@ -307,27 +672,85 @@
     return `🛬 已過表定抵達時間（${flight.arrTime}）｜可由 Google 即時航班狀態確認實際降落與航廈資訊`;
   }
 
-  // 選單隱藏／打開切換（純顯示地圖模式）
-  function setMenuHidden(hidden) {
-    state.menuHidden = Boolean(hidden);
+  // 三模式檢視切換：itinerary（全行程）｜split（圖＋行程）｜map（全地圖）
+  function setWorkspaceViewMode(mode) {
+    const validMode = mode === "itinerary" || mode === "map" ? mode : "split";
+    state.viewMode = validMode;
+    state.menuHidden = validMode === "map";
+
     const ws = document.getElementById("mainWorkspace");
-    const headerBtn = document.getElementById("toggleMenuHeaderBtn");
+    const headerMapBtn = document.getElementById("toggleMenuHeaderBtn");
+    const headerItinBtn = document.getElementById("toggleFullItineraryHeaderBtn");
     const mapBtn = document.getElementById("toggleMenuMapBtn");
 
-    ws.classList.toggle("menu-hidden", state.menuHidden);
+    if (ws) {
+      ws.classList.toggle("mode-itinerary", validMode === "itinerary");
+      ws.classList.toggle("mode-split", validMode === "split");
+      ws.classList.toggle("mode-map", validMode === "map");
+      ws.classList.toggle("menu-hidden", validMode === "map");
+      if (validMode !== "split") {
+        ws.classList.remove("map-expanded");
+      }
+    }
 
-    if (headerBtn) {
-      headerBtn.classList.toggle("active-toggle", state.menuHidden);
-      headerBtn.textContent = state.menuHidden ? "📋 打開選單" : "🗺️ 純顯示地圖";
+    if (headerMapBtn) {
+      headerMapBtn.classList.toggle("active-toggle", validMode === "map");
+      headerMapBtn.textContent = validMode === "map" ? "🧭 圖＋行程" : "🗺️ 純顯示地圖";
+    }
+    if (headerItinBtn) {
+      headerItinBtn.classList.toggle("active-toggle", validMode === "itinerary");
+      headerItinBtn.textContent = validMode === "itinerary" ? "🧭 圖＋行程" : "📖 全行程";
     }
     if (mapBtn) {
-      mapBtn.classList.toggle("menu-open-cta", state.menuHidden);
-      mapBtn.textContent = state.menuHidden ? "📋 打開行程選單" : "◀ 隱藏選單（純地圖）";
+      mapBtn.classList.toggle("menu-open-cta", validMode === "map");
+      mapBtn.textContent = validMode === "map" ? "📋 打開行程選單" : "◀ 隱藏選單（純地圖）";
     }
 
-    map.invalidateSize();
-    setTimeout(() => map.invalidateSize(), 80);
-    setTimeout(() => map.invalidateSize(), 260);
+    document.querySelectorAll("[data-view-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-view-mode") === validMode);
+    });
+
+    if (validMode !== "itinerary") {
+      map.invalidateSize();
+      setTimeout(() => map.invalidateSize(), 80);
+      setTimeout(() => map.invalidateSize(), 260);
+    }
+  }
+
+  function setMenuHidden(hidden) {
+    setWorkspaceViewMode(hidden ? "map" : "split");
+  }
+
+  function updateMobileFilterSummaryLabel() {
+    const labelEl = document.getElementById("mobileFilterSummaryLabel");
+    if (!labelEl) return;
+    if (!state.mobileFiltersCollapsed) {
+      labelEl.textContent = "📅 選擇每日行程（飯店・景點・超商）";
+      return;
+    }
+    const dayPart =
+      state.selectedDay === "all"
+        ? `全部 ${DATA.days.length} 天`
+        : `Day ${state.selectedDay}`;
+    const catMap = {
+      all: "全部類別",
+      hotel: "飯店",
+      spot: "景點",
+      store: "超商超市",
+      airport: "機場"
+    };
+    labelEl.textContent = `📅 ${dayPart}・${catMap[state.selectedCategory] || "全部"}`;
+  }
+
+  function setMobileFiltersCollapsed(collapsed) {
+    state.mobileFiltersCollapsed = Boolean(collapsed);
+    const sec = document.getElementById("sidebarControlsSection");
+    const btn = document.getElementById("toggleFiltersMobileBtn");
+    if (sec) sec.classList.toggle("filters-collapsed", state.mobileFiltersCollapsed);
+    if (btn) {
+      btn.textContent = state.mobileFiltersCollapsed ? "▼ 展開篩選" : "▲ 收合篩選";
+    }
+    updateMobileFilterSummaryLabel();
   }
 
   function getGoogleMapsUrl(place, travelMode) {
@@ -559,29 +982,33 @@
     // Draw subtle day route polyline when a specific day is selected
     if (state.selectedDay !== "all") {
       const dayNum = Number(state.selectedDay);
+      const totalDaysCount = DATA.days.length || 1;
       const routePoints = [];
+      const destAirports = DATA.places.filter(
+        (p) => p.category === "airport" && isDestinationItineraryPlace(p)
+      );
+      const primaryDestAirport = destAirports[0] || null;
 
-      // Previous night hotel if Day 2..8
       if (dayNum > 1) {
-        const prevHotel = DATA.places.find((p) => p.category === "hotel" && p.primaryDay === dayNum - 1);
-        if (prevHotel && prevHotel.lat > 30) routePoints.push([prevHotel.lat, prevHotel.lng]);
-      } else {
-        const nrt = placeById.get("airport-nrt");
-        if (nrt) routePoints.push([nrt.lat, nrt.lng]);
+        const prevHotel = DATA.places.find(
+          (p) => p.category === "hotel" && p.primaryDay === dayNum - 1 && isDestinationItineraryPlace(p)
+        );
+        if (prevHotel) routePoints.push([prevHotel.lat, prevHotel.lng]);
+      } else if (primaryDestAirport) {
+        routePoints.push([primaryDestAirport.lat, primaryDestAirport.lng]);
       }
 
-      // Day's spots in order
       DATA.places
-        .filter((p) => p.category === "spot" && p.primaryDay === dayNum && p.lat > 30)
+        .filter((p) => p.category === "spot" && p.primaryDay === dayNum && isDestinationItineraryPlace(p))
         .forEach((s) => routePoints.push([s.lat, s.lng]));
 
-      // Tonight's hotel (or NRT airport on Day 8)
-      const tonightHotel = DATA.places.find((p) => p.category === "hotel" && p.primaryDay === dayNum);
+      const tonightHotel = DATA.places.find(
+        (p) => p.category === "hotel" && p.primaryDay === dayNum && isDestinationItineraryPlace(p)
+      );
       if (tonightHotel) {
         routePoints.push([tonightHotel.lat, tonightHotel.lng]);
-      } else if (dayNum === 8) {
-        const nrt = placeById.get("airport-nrt");
-        if (nrt) routePoints.push([nrt.lat, nrt.lng]);
+      } else if (dayNum === totalDaysCount && primaryDestAirport) {
+        routePoints.push([primaryDestAirport.lat, primaryDestAirport.lng]);
       }
 
       if (routePoints.length >= 2) {
@@ -595,12 +1022,19 @@
     }
   }
 
+  function getDestinationPlacesPool(sourceList) {
+    const base = Array.isArray(sourceList) ? sourceList : DATA.places;
+    const destOnly = base.filter(isDestinationItineraryPlace);
+    return destOnly.length > 0 ? destOnly : base;
+  }
+
   function fitPlacesBoundsOnMap(rawList) {
     state.mapFlyToken++;
+    state.pendingFlyOnGpsFix = false;
     const list =
       Array.isArray(rawList) && rawList.length > 0
         ? rawList
-        : DATA.places.filter((p) => p.lat > 30);
+        : getDestinationPlacesPool(DATA.places);
     if (list.length === 0) return;
 
     if (list.length === 1) {
@@ -613,10 +1047,8 @@
   }
 
   function fitVisibleJapanBounds() {
-    const candidates = (state.syncMapFilter ? getFilteredPlaces() : DATA.places).filter(
-      (p) => p.lat > 30 // 聚焦日本關東範圍，避免連同台灣桃園機場縮太小
-    );
-    fitPlacesBoundsOnMap(candidates);
+    const source = state.syncMapFilter ? getFilteredPlaces() : DATA.places;
+    fitPlacesBoundsOnMap(getDestinationPlacesPool(source));
   }
 
   // 選擇日期行程全覽：維持目前所選天數，切換類別至「全部」並縮放呈現該日完整行程
@@ -631,18 +1063,17 @@
     renderDetailCard(null);
     renderQuickJumpOptions();
     renderCategoryCounts();
+    updateMobileFilterSummaryLabel();
     if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
     renderPlacesList();
     refreshWeatherUIInDOM();
     refreshMapMarkers();
 
-    const dayJapanPlaces = DATA.places.filter(
-      (p) => matchesDayFilter(p, state.selectedDay) && p.lat > 30
-    );
-    fitPlacesBoundsOnMap(dayJapanPlaces);
+    const dayPlaces = DATA.places.filter((p) => matchesDayFilter(p, state.selectedDay));
+    fitPlacesBoundsOnMap(getDestinationPlacesPool(dayPlaces));
   }
 
-  // 日本行程全覽：切換至「全部行程 8天總覽」＋「全部 (50)」並縮放呈現日本 8 日完整行程
+  // 全行程總覽：切換至「全部行程 N天總覽」＋「全部」並縮放呈現目的地完整行程
   function showFullJapanTripOverview() {
     state.selectedDay = "all";
     state.selectedCategory = "all";
@@ -657,6 +1088,7 @@
     renderDaySummary();
     renderQuickJumpOptions();
     renderCategoryCounts();
+    updateMobileFilterSummaryLabel();
     if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
     renderPlacesList();
     refreshWeatherUIInDOM();
@@ -667,8 +1099,7 @@
       allTab.scrollIntoView({ behavior: "smooth", inline: "start", block: "nearest" });
     }
 
-    const allJapanPlaces = DATA.places.filter((p) => p.lat > 30);
-    fitPlacesBoundsOnMap(allJapanPlaces);
+    fitPlacesBoundsOnMap(getDestinationPlacesPool(DATA.places));
   }
 
   // ==================== Pedestrian Map Walking Route Engine (No Straight Lines) ====================
@@ -1599,10 +2030,11 @@
   // ==================== UI Rendering ====================
   function renderDayTabs() {
     const container = document.getElementById("dayTabs");
+    const totalDays = DATA.days.length;
     let html = `
       <button type="button" class="day-tab ${state.selectedDay === "all" ? "active" : ""}" data-day="all">
         <span>全部行程</span>
-        <span class="tab-sub">8天總覽</span>
+        <span class="tab-sub">${totalDays}天總覽</span>
       </button>
     `;
 
@@ -1629,6 +2061,7 @@
         renderDaySummary();
         renderQuickJumpOptions();
         renderCategoryCounts();
+        updateMobileFilterSummaryLabel();
         if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
         renderPlacesList();
         refreshWeatherUIInDOM();
@@ -1791,10 +2224,11 @@
         ? DATA.days
         : DATA.days.filter((d) => d.day === Number(state.selectedDay));
 
+    const lastDayNum = DATA.days.length || 8;
     daysToRender.forEach((d) => {
       const dayItems = DATA.places.filter((p) => {
         if (state.selectedDay !== "all") return p.days.includes(d.day);
-        if (p.category === "airport") return d.day === 1 || d.day === 8;
+        if (p.category === "airport") return p.days.includes(d.day) || d.day === 1 || d.day === lastDayNum;
         return p.primaryDay === d.day;
       });
 
@@ -1855,6 +2289,7 @@
       btn.addEventListener("click", () => {
         state.selectedCategory = btn.getAttribute("data-cat");
         renderCategoryCounts();
+        updateMobileFilterSummaryLabel();
         if (state.userLocation) scheduleNearbyVisibleUserStoreRoutes();
         renderPlacesList();
         refreshWeatherUIInDOM();
@@ -1880,7 +2315,9 @@
 
     // Group by Day when viewing all days, or order cleanly within selected day
     const daysOrder =
-      state.selectedDay === "all" ? [1, 2, 3, 4, 5, 6, 7, 8] : [Number(state.selectedDay)];
+      state.selectedDay === "all"
+        ? DATA.days.map((d) => d.day)
+        : [Number(state.selectedDay)];
 
     const orderWeight = { airport: 1, spot: 2, hotel: 3, supermarket: 4, cvs: 5 };
     let html = "";
@@ -1962,6 +2399,9 @@
               <div class="place-card-top">
                 <span class="badge ${meta.badgeClass}">${escapeHtml(place.brand || meta.label)}</span>
                 ${extraBadges}
+                <button type="button" class="place-map-jump-btn" data-focus-map="${place.id}" title="切換至地圖查看此地點位置">
+                  🗺️ 地圖
+                </button>
               </div>
               <div class="place-card-title">${escapeHtml(place.name)}</div>
               <div class="place-card-desc">${escapeHtml(subDesc)}</div>
@@ -1974,10 +2414,21 @@
 
     container.innerHTML = html;
 
+    container.querySelectorAll("[data-focus-map]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute("data-focus-map");
+        if (state.viewMode === "itinerary") {
+          setWorkspaceViewMode("split");
+        }
+        selectPlace(id, { fly: true });
+      });
+    });
+
     container.querySelectorAll(".place-card").forEach((card) => {
       card.addEventListener("click", () => {
         const id = card.getAttribute("data-place-id");
-        selectPlace(id, { fly: true });
+        selectPlace(id, { fly: state.viewMode !== "itinerary" });
       });
     });
   }
@@ -2002,26 +2453,33 @@
 
     // 1. 景點詳細介紹
     if (place.category === "spot") {
+      const defaultSubRegion =
+        (DATA.tripInfo && DATA.tripInfo.defaultSubRegionName) ||
+        (DATA.tripInfo && DATA.tripInfo.destinationRegionName) ||
+        "旅遊地區";
       bodyHtml = `
         <div id="detail-weather-slot">${buildDetailWeatherCardHtml(place)}</div>
         ${photoHtml}
         <div class="detail-meta-list">
-          <div>📍 <strong>所在地區：</strong>${escapeHtml(place.region || "關東地區")}</div>
+          <div>📍 <strong>所在地區：</strong>${escapeHtml(place.region || defaultSubRegion)}</div>
           <div>🏷️ <strong>行程安排：</strong>${escapeHtml(place.tag || "景點參觀")}</div>
         </div>
         <div class="detail-intro-box">
           <div style="font-weight:700;color:#be123c;margin-bottom:4px;">📖 景點介紹</div>
           <div>${escapeHtml(place.intro)}</div>
         </div>
-        <div class="detail-actions">
+        <div class="detail-actions" style="flex-wrap:wrap;">
+          <button type="button" class="action-link-btn secondary" data-focus-detail-map="${place.id}">
+            🗺️ 在地圖查看位置
+          </button>
           <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
-            🗺️ 在 Google Maps 開啟
+            🧭 Google Maps 導航
           </a>
         </div>
       `;
     }
 
-    // 2. 飯店設施清單與周邊超商
+    // 2. 飯店設施清單與周邊超商（自動彙整 7-Eleven セブン-イレブン、FamilyMart、Lawson 與大型超市）
     else if (place.category === "hotel") {
       const tagsHtml = (place.facilityTags || [])
         .map((t) => `<span class="facility-chip">${escapeHtml(t)}</span>`)
@@ -2040,7 +2498,6 @@
         )
         .join("");
 
-      // Find paired nearby stores (依地圖步行路徑排序與顯示步行時間)
       const nearbyStores = DATA.places
         .filter((p) => (p.category === "cvs" || p.category === "supermarket") && p.hotelId === place.id)
         .map((store) => {
@@ -2052,15 +2509,33 @@
         })
         .sort((a, b) => a.sortMeters - b.sortMeters);
 
+      const brandCounts = new Map();
+      nearbyStores.forEach(({ store }) => {
+        const bName =
+          store.category === "supermarket"
+            ? `🛒 超市 (${store.brand || "超市"})`
+            : `🏪 ${store.brand || "超商"}`;
+        brandCounts.set(bName, (brandCounts.get(bName) || 0) + 1);
+      });
+      const brandSummaryHtml =
+        brandCounts.size > 0
+          ? `<div class="store-brand-summary">${Array.from(brandCounts.entries())
+              .map(
+                ([bLabel, cnt]) =>
+                  `<span class="store-brand-pill">${escapeHtml(bLabel)} ×${cnt}</span>`
+              )
+              .join("")}</div>`
+          : "";
+
       const storesHtml =
         nearbyStores.length > 0
           ? `
           <div class="nearby-stores-box">
-            <div class="nearby-stores-title">🏪 點選查看飯店周邊超商・超市地圖步行路線與時間：</div>
+            <div class="nearby-stores-title">🏪 飯店周邊超商（7-11・FamilyMart・LAWSON）＆超市步行時間：</div>
+            ${brandSummaryHtml}
             <div class="nearby-store-btns">
               ${nearbyStores
                 .map(({ store, disp }) => {
-                  // 若該路線尚未快取，背景觸發計算
                   if (!disp.ready) ensureHotelToStoreRoute(store);
                   const rightLabel = disp.ready
                     ? `${disp.walkTimeText.replace("🚶 ", "")}（${disp.routeDistText.replace("地圖路徑 ", "")}）➔`
@@ -2096,9 +2571,12 @@
           ${escapeHtml(place.shoppingTip)}
         </div>
         ${storesHtml}
-        <div class="detail-actions">
+        <div class="detail-actions" style="flex-wrap:wrap;">
+          <button type="button" class="action-link-btn secondary" data-focus-detail-map="${place.id}">
+            🗺️ 在地圖查看位置
+          </button>
           <a class="action-link-btn" href="${getGoogleMapsUrl(place)}" target="_blank" rel="noopener">
-            🗺️ Google Maps 飯店位置
+            🧭 Google Maps 飯店位置
           </a>
         </div>
       `;
@@ -2149,6 +2627,9 @@
         </div>
 
         <div class="detail-actions" style="flex-wrap:wrap;">
+          <button type="button" class="action-link-btn secondary" data-focus-detail-map="${place.id}">
+            🗺️ 在地圖查看路線
+          </button>
           <a class="action-link-btn" href="${getGoogleMapsUrl(place, "walking")}" target="_blank" rel="noopener">
             🚶 Google Maps 步行導航
           </a>
@@ -2235,15 +2716,25 @@
       renderQuickJumpOptions();
     });
 
+    wrapper.querySelectorAll("[data-focus-detail-map]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-focus-detail-map");
+        if (state.viewMode === "itinerary") {
+          setWorkspaceViewMode("split");
+        }
+        selectPlace(pid, { fly: true });
+      });
+    });
+
     wrapper.querySelectorAll("[data-jump-store]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        selectPlace(btn.getAttribute("data-jump-store"), { fly: true });
+        selectPlace(btn.getAttribute("data-jump-store"), { fly: state.viewMode !== "itinerary" });
       });
     });
 
     wrapper.querySelectorAll("[data-jump-hotel]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        selectPlace(btn.getAttribute("data-jump-hotel"), { fly: true });
+        selectPlace(btn.getAttribute("data-jump-hotel"), { fly: state.viewMode !== "itinerary" });
       });
     });
 
@@ -2433,7 +2924,8 @@
         icon: gpsIcon,
         zIndexOffset: 1000
       }).addTo(map);
-      userMarker.bindPopup(popupContent);
+      // autoPan: false 防止每 60 秒背景執行 setPopupContent / setLatLng 更新定位時間時，Leaflet 自動把地圖視角拉回目前位置！
+      userMarker.bindPopup(popupContent, { autoPan: false });
 
       userAccuracyCircle = L.circle([lat, lng], {
         radius: Math.min(Math.max(accuracy || 25, 15), 2500),
@@ -2444,6 +2936,10 @@
       }).addTo(map);
     } else {
       userMarker.setLatLng([lat, lng]);
+      const popupObj = userMarker.getPopup();
+      if (popupObj) {
+        popupObj.options.autoPan = false;
+      }
       userMarker.setPopupContent(popupContent);
       userAccuracyCircle.setLatLng([lat, lng]);
       userAccuracyCircle.setRadius(Math.min(Math.max(accuracy || 25, 15), 2500));
@@ -2455,7 +2951,8 @@
       updateGpsStatusUI("error", "此瀏覽器不支援 GPS 定位");
       return;
     }
-    if (flyOnFix) {
+    const requestWantsFly = Boolean(flyOnFix);
+    if (requestWantsFly) {
       state.pendingFlyOnGpsFix = true;
     }
     if (state.RequestInFlight && !isManualImmediate) return;
@@ -2465,6 +2962,7 @@
     }
 
     const reqToken = ++state.gpsRequestToken;
+    const flyStartMapToken = state.mapFlyToken;
     state.RequestInFlight = true;
     navigator.geolocation.getCurrentPosition(
       (position) => {
@@ -2474,7 +2972,6 @@
         const nowMs = Date.now();
         const rawTs =
           position && typeof position.timestamp === "number" ? position.timestamp : 0;
-        // 僅當硬體 timestamp 為合法 Unix Epoch 時間（誤差 1 小時內）才採用，防止部分行動驅動回傳開機相對毫秒
         const fixTime =
           rawTs > 0 && Math.abs(nowMs - rawTs) < 3600 * 1000 ? new Date(rawTs) : new Date(nowMs);
         state.userLocation = {
@@ -2500,9 +2997,12 @@
           );
         }
 
-        const shouldOpenPopup = Boolean(flyOnFix || state.pendingFlyOnGpsFix);
-        const shouldFly = Boolean(shouldOpenPopup || state.followUser);
+        // 僅當「使用者已開啟🎯視角跟隨定位」或「本次是由📍定位我的位置按鈕主動觸發且期間未再拖曳地圖」時才移動地圖視角
+        const manualFlyStillValid = Boolean(
+          requestWantsFly && state.pendingFlyOnGpsFix && state.mapFlyToken === flyStartMapToken
+        );
         state.pendingFlyOnGpsFix = false;
+        const shouldFly = Boolean(state.followUser || manualFlyStillValid);
 
         if (shouldFly) {
           const targetZoom = Math.max(map.getZoom(), 15);
@@ -2510,13 +3010,13 @@
             .getCenter()
             .distanceTo([state.userLocation.lat, state.userLocation.lng]);
           if (distFromCenter < 12 && map.getZoom() >= targetZoom) {
-            if (shouldOpenPopup && userMarker) userMarker.openPopup();
+            if (manualFlyStillValid && userMarker) userMarker.openPopup();
           } else {
             const flyToken = ++state.mapFlyToken;
             map.flyTo([state.userLocation.lat, state.userLocation.lng], targetZoom, {
               duration: 0.85
             });
-            if (shouldOpenPopup && userMarker) {
+            if (manualFlyStillValid && userMarker) {
               map.once("moveend", () => {
                 if (state.mapFlyToken === flyToken) userMarker.openPopup();
               });
@@ -4382,11 +4882,18 @@
             }
           }
 
-          if (depLeg || arrLeg) {
-            const prevPair = byFlightId[f.id] || { depLeg: null, arrLeg: null };
+          if (depLeg || arrLeg || rec.telemetry) {
+            const prevPair = byFlightId[f.id] || {
+              depLeg: null,
+              arrLeg: null,
+              telemetry: null,
+              routeMeta: null
+            };
             byFlightId[f.id] = {
               depLeg: prevPair.depLeg || depLeg,
-              arrLeg: prevPair.arrLeg || arrLeg
+              arrLeg: prevPair.arrLeg || arrLeg,
+              telemetry: prevPair.telemetry || (!isSimulated && rec.telemetry ? rec.telemetry : null),
+              routeMeta: prevPair.routeMeta || rec.routeMeta || null
             };
             matchedAny = true;
           }
@@ -4465,64 +4972,146 @@
     return byFlightId;
   }
 
-  // 僅於「實際搭機日且接近表定起降時段（起飛前 2 小時至抵達後 8 小時）」才啟用即時 ADS-B 空中雷達，
-  // 避免前一日／後一日同班號日常航班造成誤判「空中飛行中」
+  // 僅於「實際搭機追蹤時段（起飛前 2 小時至有效降落後 3 小時）」啟用即時航機定位雷達，避免非當班機號誤判
   function isFlightInLiveRadarWindow(flight, dateCtx) {
     if (!flight || (dateCtx && dateCtx.isSimulated)) return false;
     const depMs = new Date(flight.depIso).getTime();
-    const arrMs = new Date(flight.arrIso).getTime();
-    if (isNaN(depMs) || isNaN(arrMs)) return false;
+    const schedArrMs = new Date(flight.arrIso).getTime();
+    if (isNaN(depMs) || isNaN(schedArrMs)) return false;
+    const live = state.liveFlightData ? state.liveFlightData[flight.id] : null;
+    const effArrMs =
+      live && live.hasLiveOfficial && typeof live.estArrUtcMs === "number" && live.estArrUtcMs > schedArrMs
+        ? live.estArrUtcMs
+        : schedArrMs;
     const nowMs = Date.now();
-    return nowMs >= depMs - 2 * 3600000 && nowMs <= arrMs + 8 * 3600000;
+    return nowMs >= depMs - 2 * 3600000 && nowMs <= effArrMs + 3 * 3600000;
   }
 
-  async function fetchOpenSkyAirborneMap(eligibleFlights) {
-    const mapRes = {};
-    if (!Array.isArray(eligibleFlights) || eligibleFlights.length === 0) {
-      return mapRes;
+  // 委派至獨立拆分之 Tier-1 國際公開航空模組（Flightradar24 -> FlightAware -> 全球 ADS-B / OpenSky）
+  async function fetchInternationalFlightData(activeFlights, radarEligibleFlights, dateCtx) {
+    const reg = window.AirportFidsRegistry;
+    if (!reg || typeof reg.fetchInternationalFlights !== "function") {
+      return {};
     }
-    try {
-      const url = "https://opensky-network.org/api/states/all?lamin=22&lomin=119&lamax=38&lomax=143";
-      const resp = await fetchWithTimeout(url, {}, 5000);
-      if (!resp.ok) return mapRes;
-      const json = await resp.json();
-      const states = Array.isArray(json.states) ? json.states : [];
-
-      eligibleFlights.forEach((f) => {
-        if (!f.icaoCallsign) return;
-        const target = f.icaoCallsign.toUpperCase();
-        const s = states.find(
-          (row) => row && typeof row[1] === "string" && row[1].trim().toUpperCase() === target
-        );
-        if (s) {
-          mapRes[f.id] = {
-            inAir: !s[8],
-            onGround: Boolean(s[8]),
-            lng: s[5],
-            lat: s[6],
-            altitudeM: s[7] != null ? Math.round(s[7]) : null,
-            speedKmh: s[9] != null ? Math.round(s[9] * 3.6) : null
-          };
-        }
-      });
-    } catch (_) {
-      // ignore network error
-    }
-    return mapRes;
+    const liveRadarIds = new Set((radarEligibleFlights || []).map((f) => f.id));
+    return reg.fetchInternationalFlights(activeFlights, {
+      isSimulated: Boolean(dateCtx && dateCtx.isSimulated),
+      liveRadarIds
+    });
   }
 
-  async function refreshAllLiveFlightStatuses() {
+  function mergePrimaryAndSupplementLeg(primaryLeg, supplementLeg) {
+    if (!primaryLeg) return supplementLeg || null;
+    if (!supplementLeg) return primaryLeg;
+    const merged = { ...primaryLeg };
+    [
+      "terminal",
+      "terminalShort",
+      "gate",
+      "counter",
+      "baggage",
+      "lobby",
+      "schedClock",
+      "estClock",
+      "statusRaw",
+      "aircraft",
+      "officialPublishedAt"
+    ].forEach((k) => {
+      if (!merged[k] && supplementLeg[k]) {
+        merged[k] = supplementLeg[k];
+      }
+    });
+    return merged;
+  }
+
+  const AIRPORT_DISPLAY_LABELS = {
+    TPE: { termPrefix: "桃機", gatePrefix: "桃園", city: "台北桃園", full: "桃園國際機場" },
+    TSA: { termPrefix: "松山", gatePrefix: "松山", city: "台北松山", full: "台北松山機場" },
+    KHH: { termPrefix: "高機", gatePrefix: "高雄", city: "高雄小港", full: "高雄國際機場" },
+    RMQ: { termPrefix: "中機", gatePrefix: "台中", city: "台中清泉崗", full: "台中國際機場" },
+    NRT: { termPrefix: "成田", gatePrefix: "成田", city: "東京成田", full: "東京成田國際機場" },
+    HND: { termPrefix: "羽田", gatePrefix: "羽田", city: "東京羽田", full: "東京羽田國際機場" },
+    KIX: { termPrefix: "關西", gatePrefix: "關西", city: "大阪關西", full: "大阪關西國際機場" },
+    FUK: { termPrefix: "福岡", gatePrefix: "福岡", city: "福岡", full: "福岡國際機場" },
+    CTS: { termPrefix: "新千歲", gatePrefix: "新千歲", city: "札幌新千歲", full: "新千歲機場" },
+    OKA: { termPrefix: "那霸", gatePrefix: "那霸", city: "沖繩那霸", full: "那霸國際機場" },
+    NGO: { termPrefix: "中部", gatePrefix: "名古屋", city: "名古屋中部", full: "中部國際機場" },
+    ICN: { termPrefix: "仁川", gatePrefix: "仁川", city: "首爾仁川", full: "仁川國際機場" },
+    BKK: { termPrefix: "曼谷", gatePrefix: "曼谷", city: "曼谷", full: "曼谷蘇凡納布機場" },
+    SIN: { termPrefix: "樟宜", gatePrefix: "樟宜", city: "新加坡", full: "新加坡樟宜機場" }
+  };
+
+  function getUniversalAirportDisplay(apCode, fallbackCity) {
+    const code = String(apCode || "").toUpperCase();
+    if (AIRPORT_DISPLAY_LABELS[code]) return AIRPORT_DISPLAY_LABELS[code];
+    const regMeta =
+      window.AirportFidsRegistry &&
+      window.AirportFidsRegistry.utils &&
+      window.AirportFidsRegistry.utils.getAirportMeta
+        ? window.AirportFidsRegistry.utils.getAirportMeta(code)
+        : null;
+    const city = fallbackCity || (regMeta && regMeta.city) || code;
+    const full = (regMeta && regMeta.name) || `${city}機場`;
+    return { termPrefix: city, gatePrefix: city, city, full };
+  }
+
+  function scheduleNextFlightRefresh() {
+    if (state.flightRefreshTimerId) {
+      clearTimeout(state.flightRefreshTimerId);
+      state.flightRefreshTimerId = null;
+    }
     const dateCtx = getCurrentDateContext();
-    const activeFlights = (DATA.tripInfo.flights || []).filter(
-      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
-    );
-    if (activeFlights.length === 0 || state.flightFetchInFlight) {
+    const flights = (DATA.tripInfo && DATA.tripInfo.flights) || [];
+    let bestIntervalMs = null;
+
+    flights.forEach((f) => {
+      const sched = evaluateFlightTrackingSchedule(f, dateCtx);
+      if (sched.active && typeof sched.frontendIntervalMs === "number") {
+        if (bestIntervalMs === null || sched.frontendIntervalMs < bestIntervalMs) {
+          bestIntervalMs = sched.frontendIntervalMs;
+        }
+      }
+    });
+
+    if (bestIntervalMs !== null) {
+      state.flightRefreshTimerId = setTimeout(() => {
+        refreshAllLiveFlightStatuses();
+      }, bestIntervalMs);
+    } else {
+      // 非追蹤期（早於起飛前 12h 或晚於降落後 12h）：不發送任何外部 API 請求，僅每 5 分鐘在本地檢查是否已跨入起飛前 12 小時
+      state.flightRefreshTimerId = setTimeout(() => {
+        const checkCtx = getCurrentDateContext();
+        const anyNowActive = flights.some(
+          (f) => evaluateFlightTrackingSchedule(f, checkCtx).active
+        );
+        updateHeaderFlightBadge();
+        if (anyNowActive) {
+          refreshAllLiveFlightStatuses();
+        } else {
+          renderSidebarLiveFlightBanner();
+          scheduleNextFlightRefresh();
+        }
+      }, 5 * 60 * 1000);
+    }
+  }
+
+  async function refreshAllLiveFlightStatuses(options = {}) {
+    const forceAll = Boolean(options && options.forceAll);
+    const dateCtx = getCurrentDateContext();
+    const allFlights = (DATA.tripInfo && DATA.tripInfo.flights) || [];
+    const targetFlights = forceAll
+      ? allFlights
+      : allFlights.filter((f) => evaluateFlightTrackingSchedule(f, dateCtx).active);
+
+    updateHeaderFlightBadge();
+    if (targetFlights.length === 0 || state.flightFetchInFlight) {
       renderSidebarLiveFlightBanner();
+      scheduleNextFlightRefresh();
       return;
     }
 
     state.flightFetchInFlight = true;
-    activeFlights.forEach((f) => {
+    targetFlights.forEach((f) => {
       if (!state.liveFlightData[f.id]) {
         state.liveFlightData[f.id] = { loading: true };
       } else {
@@ -4531,21 +5120,25 @@
     });
     renderSidebarLiveFlightBanner();
 
-    const radarEligibleFlights = activeFlights.filter((f) =>
+    const radarEligibleFlights = targetFlights.filter((f) =>
       isFlightInLiveRadarWindow(f, dateCtx)
     );
-    const [fidsById, adsbById] = await Promise.all([
-      fetchDualAirportOfficialFids(activeFlights, dateCtx),
-      fetchOpenSkyAirborneMap(radarEligibleFlights)
+
+    // 優先查詢 Tier-1 國際航班模組（Flightradar24 / FlightAware / 全球公開 ADS-B），其次以 Tier-2 各機場官方模組備援與補充櫃台／轉盤
+    const [intlById, fidsById] = await Promise.all([
+      fetchInternationalFlightData(targetFlights, radarEligibleFlights, dateCtx),
+      fetchDualAirportOfficialFids(targetFlights, dateCtx)
     ]);
 
     const now = new Date();
-    activeFlights.forEach((f) => {
-      const pair = fidsById[f.id] || { depLeg: null, arrLeg: null };
-      const depLeg = pair.depLeg || null;
-      const arrLeg = pair.arrLeg || null;
+    targetFlights.forEach((f) => {
+      const intlEntry = intlById[f.id] || {};
+      const fidsPair = fidsById[f.id] || { depLeg: null, arrLeg: null, telemetry: null };
+      const depLeg = mergePrimaryAndSupplementLeg(intlEntry.depLeg, fidsPair.depLeg);
+      const arrLeg = mergePrimaryAndSupplementLeg(intlEntry.arrLeg, fidsPair.arrLeg);
       const anyLeg = depLeg || arrLeg;
-      const adsb = adsbById[f.id] || null;
+      const adsb = intlEntry.telemetry || fidsPair.telemetry || null;
+
       const schedDepDefault = extractClockHHMM(f.depTime, "--:--");
       const schedArrDefault = extractClockHHMM(f.arrTime, "--:--");
 
@@ -4557,17 +5150,22 @@
       let arrDayOffset = 0;
       let estDepShortDate = "";
       let estArrShortDate = "";
+      let estArrUtcMs = null;
 
-      const isOutbound = f.depAirportCode === "TPE";
-      let depTermShort = isOutbound ? "T1" : "T2";
-      let arrTermShort = isOutbound ? "T2" : "T1";
+      const depDisp = getUniversalAirportDisplay(f.depAirportCode, f.depCity);
+      const arrDisp = getUniversalAirportDisplay(f.arrAirportCode, f.arrCity);
+      const isOutbound = homeAirportSet.has(String(f.depAirportCode || "").toUpperCase());
+      let depTermShort = f.depTerminalDefault || (isOutbound ? "T1" : "T2");
+      let arrTermShort = f.arrTerminalDefault || (isOutbound ? "T2" : "T1");
 
       if (depLeg) {
         schedDepClock = depLeg.schedClock || schedDepDefault;
         estDepClock = depLeg.estClock || schedDepClock;
         depTermShort =
           depLeg.terminalShort ||
-          (depLeg.terminal ? depLeg.terminal.replace(/^成田\s*/, "").split(" ")[0] : depTermShort);
+          (depLeg.terminal
+            ? depLeg.terminal.replace(new RegExp(`^${depDisp.termPrefix}\\s*`), "").split(" ")[0]
+            : depTermShort);
         const baseDepIso = depLeg.schedDateIso || f.flightDate;
         const targetDepIso = depLeg.estDateIso || baseDepIso;
         depDayOffset = computeIsoDayDiff(baseDepIso, targetDepIso);
@@ -4581,18 +5179,29 @@
         estArrClock = arrLeg.estClock || schedArrClock;
         arrTermShort =
           arrLeg.terminalShort ||
-          (arrLeg.terminal ? arrLeg.terminal.replace(/^成田\s*/, "").split(" ")[0] : arrTermShort);
+          (arrLeg.terminal
+            ? arrLeg.terminal.replace(new RegExp(`^${arrDisp.termPrefix}\\s*`), "").split(" ")[0]
+            : arrTermShort);
         const baseArrIso = arrLeg.schedDateIso || f.flightDate;
         const targetArrIso = arrLeg.estDateIso || baseArrIso;
         arrDayOffset = computeIsoDayDiff(baseArrIso, targetArrIso);
         if (arrDayOffset !== 0) {
           estArrShortDate = formatIsoShortMonthDay(targetArrIso);
         }
+        const arrIsoStr = String(f.arrIso || "").trim();
+        const tzPart =
+          arrIsoStr.length >= 6 && (arrIsoStr[arrIsoStr.length - 6] === "+" || arrIsoStr[arrIsoStr.length - 6] === "-")
+            ? arrIsoStr.slice(-6)
+            : "Z";
+        if (targetArrIso && estArrClock && estArrClock !== "--:--") {
+          const parsedEstMs = new Date(`${targetArrIso}T${estArrClock}:00${tzPart}`).getTime();
+          if (!isNaN(parsedEstMs)) {
+            estArrUtcMs = parsedEstMs;
+          }
+        }
       }
 
-      const terminal = isOutbound
-        ? `桃機 ${depTermShort} ➔ 成田 ${arrTermShort}`
-        : `成田 ${depTermShort} ➔ 桃機 ${arrTermShort}`;
+      const terminal = `${depDisp.termPrefix} ${depTermShort} ➔ ${arrDisp.termPrefix} ${arrTermShort}`;
 
       const depIsDemo = Boolean(
         depLeg && (depLeg.isDemoSample || (depLeg.schedDateIso && depLeg.schedDateIso !== f.flightDate))
@@ -4635,7 +5244,9 @@
       let fourthCellVal;
       let fourthIsDemo = false;
 
+      const defaultAircraftLabel = f.airline ? `${f.airline}客機` : "排定客機";
       const targetLegAircraft =
+        (adsb && adsb.aircraft) ||
         (depLeg && !depIsDemo && depLeg.aircraft) ||
         (arrLeg && !arrIsDemo && arrLeg.aircraft) ||
         "";
@@ -4651,12 +5262,17 @@
         ? targetLegAircraft
         : demoAircraftLeg
         ? tagDemoVal(demoAircraftLeg.aircraft, true, demoAircraftShort)
-        : "星宇客機";
+        : defaultAircraftLabel;
+
+      const defaultOutboundCounterHint =
+        (DATA.tripInfo &&
+          DATA.tripInfo.meetup &&
+          DATA.tripInfo.meetup.defaultDepCounterHint) ||
+        "待公布";
 
       if (isOutbound) {
-        // 去程 JX804：桃園出發 (depLeg=TPE) ➔ 成田抵達 (arrLeg=NRT)
-        gateLabel = "桃園出發登機門";
-        gateTooltip = "桃園國際機場出境登機門";
+        gateLabel = `${depDisp.gatePrefix}出發登機門`;
+        gateTooltip = `${depDisp.full}出境登機門`;
         if (depLeg && depLeg.gate) {
           gate = tagDemoVal(depLeg.gate, depIsDemo, depSampleShort);
           gateIsDemo = depIsDemo;
@@ -4664,28 +5280,29 @@
           gate = "待公布";
         }
 
-        counterOrBaggageLabel = "桃園報到櫃台";
+        counterOrBaggageLabel = `${depDisp.gatePrefix}報到櫃台`;
         if (depLeg && depLeg.counter) {
           counterOrBaggageVal = tagDemoVal(`${depLeg.counter} 櫃台`, depIsDemo, depSampleShort);
           cbIsDemo = depIsDemo;
         } else {
-          counterOrBaggageVal = "星宇 5 號櫃台";
+          counterOrBaggageVal = defaultOutboundCounterHint;
         }
 
-        const nrtArrParts = [];
-        if (arrLeg && arrLeg.gate) nrtArrParts.push(`${arrLeg.gate} 門`);
-        if (arrLeg && arrLeg.lobby) nrtArrParts.push(arrLeg.lobby);
-        if (nrtArrParts.length > 0) {
-          fourthCellLabel = "成田抵達機門 / 大廳";
-          fourthCellVal = tagDemoVal(nrtArrParts.join("・"), arrIsDemo, arrSampleShort);
+        const arrParts = [];
+        if (arrLeg && arrLeg.gate) arrParts.push(`${arrLeg.gate} 門`);
+        if (arrLeg && arrLeg.lobby) arrParts.push(arrLeg.lobby);
+        if (arrLeg && arrLeg.baggage) arrParts.push(`${arrLeg.baggage} 號轉盤`);
+        if (arrParts.length > 0) {
+          fourthCellLabel = `${arrDisp.gatePrefix}抵達機門 / 大廳`;
+          fourthCellVal = tagDemoVal(arrParts.join("・"), arrIsDemo, arrSampleShort);
           fourthIsDemo = arrIsDemo;
         } else {
-          fourthCellLabel = "成田抵達 / 機型";
+          fourthCellLabel = `${arrDisp.gatePrefix}抵達 / 機型`;
           if (arrLeg) {
             fourthCellVal =
               arrIsDemo && arrSampleShort
-                ? `成田 ${arrTermShort}（${arrSampleShort}樣本待公布）`
-                : `成田 ${arrTermShort}（待公布機門）`;
+                ? `${arrDisp.termPrefix} ${arrTermShort}（${arrSampleShort}樣本待公布）`
+                : `${arrDisp.termPrefix} ${arrTermShort}（待公布機門）`;
             fourthIsDemo = arrIsDemo;
           } else {
             fourthCellVal = knownAircraft;
@@ -4693,14 +5310,12 @@
           }
         }
       } else {
-        // 回程 JX801：成田出發 (depLeg=NRT) ➔ 桃園抵達 (arrLeg=TPE)
-        // 若抵達端為目標航班日且已有桃機機門、而起飛端僅為無登機門之預覽樣本時，優先呈現目標日桃機抵達機門（BUG-017G）
         const preferTargetArrGate = Boolean(
           arrLeg && !arrIsDemo && arrLeg.gate && (!depLeg || (depIsDemo && !depLeg.gate))
         );
         if (!preferTargetArrGate && (depLeg || !(arrLeg && arrLeg.gate))) {
-          gateLabel = "成田出發登機門";
-          gateTooltip = "東京成田國際機場出境登機門（請併同現場看板確認）";
+          gateLabel = `${depDisp.gatePrefix}出發登機門`;
+          gateTooltip = `${depDisp.full}出境登機門（請併同現場看板確認）`;
           if (depLeg && depLeg.gate) {
             gate = tagDemoVal(depLeg.gate, depIsDemo, depSampleShort);
             gateIsDemo = depIsDemo;
@@ -4708,17 +5323,16 @@
             gate = "待公布";
           }
         } else {
-          // 若成田端暫無連線但桃機端已提供入境機門，明確標示「桃園抵達機門」絕不混淆
-          gateLabel = "桃園抵達機門";
-          gateTooltip = "桃園國際機場入境停靠機門（成田出發登機門請依成田機場現場看板為準）";
+          gateLabel = `${arrDisp.gatePrefix}抵達機門`;
+          gateTooltip = `${arrDisp.full}入境停靠機門（${depDisp.gatePrefix}出發登機門請依現場看板為準）`;
           gate = tagDemoVal(arrLeg.gate, arrIsDemo, arrSampleShort);
           gateIsDemo = arrIsDemo;
         }
 
-        counterOrBaggageLabel = "成田報到櫃台";
+        counterOrBaggageLabel = `${depDisp.gatePrefix}報到櫃台`;
         if (depLeg && depLeg.counter) {
           counterOrBaggageVal = tagDemoVal(
-            `成田 ${depTermShort}・${depLeg.counter} 櫃台`,
+            `${depDisp.termPrefix} ${depTermShort}・${depLeg.counter} 櫃台`,
             depIsDemo,
             depSampleShort
           );
@@ -4727,30 +5341,32 @@
           counterOrBaggageVal = "待公布";
         }
 
-        const tpeArrParts = [];
-        if (arrLeg && arrLeg.baggage) tpeArrParts.push(`${arrLeg.baggage} 號轉盤`);
+        const homeArrParts = [];
+        if (arrLeg && arrLeg.baggage) homeArrParts.push(`${arrLeg.baggage} 號轉盤`);
         if (arrLeg && arrLeg.gate && (depLeg && !preferTargetArrGate)) {
-          tpeArrParts.push(`${arrLeg.gate} 機門`);
+          homeArrParts.push(`${arrLeg.gate} 機門`);
         }
-        fourthCellLabel = "桃機行李轉盤";
-        if (tpeArrParts.length > 0) {
-          fourthCellVal = tagDemoVal(tpeArrParts.join("・"), arrIsDemo, arrSampleShort);
+        fourthCellLabel = `${arrDisp.termPrefix}行李轉盤`;
+        if (homeArrParts.length > 0) {
+          fourthCellVal = tagDemoVal(homeArrParts.join("・"), arrIsDemo, arrSampleShort);
           fourthIsDemo = arrIsDemo;
         } else {
           fourthCellVal = "待公布";
         }
       }
 
-      let sourceName = "表定時刻自動推算（待機場公布即時異動）";
+      let sourceName = "表定時刻自動推算（待國際平台或機場公布即時異動）";
+      const intlProviderLabel = adsb && adsb.provider ? adsb.provider : "";
       if (depLeg && arrLeg) {
         const bothSynced = Boolean(depLeg.officialSyncedAt || arrLeg.officialSyncedAt);
+        const intlPrefix = intlProviderLabel ? `${intlProviderLabel} 國際優先 ＋ ` : "";
         sourceName = bothSynced
-          ? "桃機 (TPE) ＋ 成田 (NRT) 官方雙機場同步"
-          : "桃機 (TPE) ＋ 成田 (NRT) 官方雙機場即時連線";
+          ? `${intlPrefix}${depDisp.termPrefix} (${f.depAirportCode}) ＋ ${arrDisp.termPrefix} (${f.arrAirportCode}) 雙機場同步`
+          : `${intlPrefix}${depDisp.termPrefix} (${f.depAirportCode}) ＋ ${arrDisp.termPrefix} (${f.arrAirportCode}) 即時連線`;
       } else if (anyLeg) {
-        sourceName = anyLeg.sourceName;
-      } else if (adsb && adsb.inAir) {
-        sourceName = "公開空域 ADS-B 即時航跡";
+        sourceName = intlProviderLabel ? `${intlProviderLabel} ＋ ${anyLeg.sourceName}` : anyLeg.sourceName;
+      } else if (adsb && (adsb.inAir || adsb.onGround)) {
+        sourceName = `${intlProviderLabel || "國際 ADS-B"} 即時航機追蹤`;
       }
 
       const depFreshness = evaluateLegFreshness(depLeg, f.depAirportCode, "起飛端");
@@ -4771,6 +5387,8 @@
       state.liveFlightData[f.id] = {
         loading: false,
         fetchedAt: now,
+        manualLoaded: forceAll,
+        estArrUtcMs,
         depFreshness,
         arrFreshness,
         hasLiveOfficial,
@@ -4818,7 +5436,6 @@
 
     state.flightFetchInFlight = false;
 
-    // 同步更新畫面上所有可見的航班看板（左側主畫面看板、已開啟的航班彈窗、已開啟的機場資訊卡）
     renderSidebarLiveFlightBanner();
     const modal = document.getElementById("tripInfoModal");
     if (modal && !modal.classList.contains("hidden")) {
@@ -4830,6 +5447,8 @@
         renderDetailCard(sel);
       }
     }
+
+    scheduleNextFlightRefresh();
   }
 
   function buildOnScreenFidsBoardHtml(flight, win, dateCtx) {
@@ -4909,32 +5528,38 @@
           })</span>`
         : "";
 
+    const depDisp = getUniversalAirportDisplay(flight.depAirportCode, flight.depCity);
+    const arrDisp = getUniversalAirportDisplay(flight.arrAirportCode, flight.arrCity);
+    const isOutbound = homeAirportSet.has(String(flight.depAirportCode || "").toUpperCase());
+    const defaultDepTerm = flight.depTerminalDefault || (isOutbound ? "T1" : "T2");
+    const defaultArrTerm = flight.arrTerminalDefault || (isOutbound ? "T2" : "T1");
+
     const terminal =
       (live && live.terminal) ||
-      (flight.depAirportCode === "TPE" ? "桃機 T1 ➔ 成田 T2" : "成田 T2 ➔ 桃機 T1");
+      `${depDisp.termPrefix} ${defaultDepTerm} ➔ ${arrDisp.termPrefix} ${defaultArrTerm}`;
     const gateLabel =
-      (live && live.gateLabel) ||
-      (flight.depAirportCode === "TPE" ? "桃園出發登機門" : "成田出發登機門");
+      (live && live.gateLabel) || `${depDisp.gatePrefix}出發登機門`;
     const gateTooltip =
-      (live && live.gateTooltip) ||
-      (flight.depAirportCode === "TPE"
-        ? "桃園國際機場出境登機門"
-        : "東京成田國際機場出境登機門（請併同現場看板確認）");
+      (live && live.gateTooltip) || `${depDisp.full}出境登機門`;
     const gate = (live && live.gate) || "待公布";
     const gateIsDemo = Boolean(live && live.gateIsDemo);
     const cbLabel =
-      (live && live.counterOrBaggageLabel) ||
-      (flight.depAirportCode === "TPE" ? "桃園報到櫃台" : "成田報到櫃台");
+      (live && live.counterOrBaggageLabel) || `${depDisp.gatePrefix}報到櫃台`;
     const cbVal =
       (live && live.counterOrBaggageVal) ||
-      (flight.depAirportCode === "TPE" ? "星宇 5 號櫃台" : "待公布");
+      (isOutbound &&
+      DATA.tripInfo &&
+      DATA.tripInfo.meetup &&
+      DATA.tripInfo.meetup.defaultDepCounterHint
+        ? DATA.tripInfo.meetup.defaultDepCounterHint
+        : "待公布");
     const cbIsDemo = Boolean(live && live.cbIsDemo);
     const fourthCellLabel =
       (live && live.fourthCellLabel) ||
-      (flight.depAirportCode === "TPE" ? "成田抵達 / 機型" : "桃機行李轉盤");
+      (isOutbound ? `${arrDisp.gatePrefix}抵達 / 機型` : `${arrDisp.termPrefix}行李轉盤`);
     const fourthCellVal =
       (live && live.fourthCellVal) ||
-      (flight.depAirportCode === "TPE" ? "星宇客機" : "待公布");
+      (isOutbound ? (flight.airline ? `${flight.airline}客機` : "排定客機") : "待公布");
     const fourthIsDemo = Boolean(live && live.fourthIsDemo);
 
     const depDemoTagHtml =
@@ -4963,9 +5588,14 @@
     const phaseDesc = describeFlightSchedulePhase(flight, dateCtx.now);
     let telemetryLine = escapeHtml(phaseDesc);
     if (live && live.adsb && live.adsb.inAir) {
-      telemetryLine = `📡 <strong>空中即時雷達 (${escapeHtml(flight.icaoCallsign)})：</strong>✈️ 飛行中${
+      const radarSrc = live.adsb.provider || "國際航跡雷達";
+      const regPart = live.adsb.registration ? `｜機身 ${escapeHtml(live.adsb.registration)}` : "";
+      const typePart = live.adsb.aircraft ? ` (${escapeHtml(live.adsb.aircraft)})` : "";
+      telemetryLine = `📡 <strong>${escapeHtml(radarSrc)} 即時航跡 (${escapeHtml(
+        flight.icaoCallsign
+      )}${typePart})：</strong>✈️ 空中飛行中${
         live.adsb.altitudeM != null ? `｜高度 ${live.adsb.altitudeM.toLocaleString()} m` : ""
-      }${live.adsb.speedKmh != null ? `｜地速 ${live.adsb.speedKmh} km/h` : ""}`;
+      }${live.adsb.speedKmh != null ? `｜地速 ${live.adsb.speedKmh} km/h` : ""}${regPart}`;
     } else if (live && live.hasAnyDemoLeg) {
       const legDateNotes = [];
       if (live.hasDepLeg && live.depSampleDate) {
@@ -5041,32 +5671,68 @@
       }
     }
 
+    const reg = window.AirportFidsRegistry;
+    const fr24Prov = reg && reg.getInternationalProvider ? reg.getInternationalProvider("FR24") : null;
+    const faProv =
+      reg && reg.getInternationalProvider ? reg.getInternationalProvider("FLIGHTAWARE") : null;
+    const fr24Url =
+      fr24Prov && typeof fr24Prov.getTrackingUrl === "function"
+        ? fr24Prov.getTrackingUrl(flight)
+        : `https://www.flightradar24.com/data/flights/${encodeURIComponent(
+            String(flight.flightCode || "").toLowerCase()
+          )}`;
+    const flightAwareUrl =
+      faProv && typeof faProv.getTrackingUrl === "function"
+        ? faProv.getTrackingUrl(flight)
+        : `https://www.flightaware.com/live/flight/${encodeURIComponent(
+            flight.icaoCallsign || flight.flightCode || ""
+          )}`;
     const googleUrl = getGoogleFlightStatusUrl(flight);
-    const starluxUrl = "https://www.starlux-airlines.com/zh-TW/check-in-fly/flight-status";
-    const tpeBoardUrl =
-      flight.depAirportCode === "TPE"
-        ? "https://www.taoyuan-airport.com/flight_depart"
-        : "https://www.taoyuan-airport.com/flight_arrival";
-    const nrtBoardUrl =
-      flight.depAirportCode === "NRT"
-        ? "https://www.narita-airport.jp/zh-tc/flight/dep-search/"
-        : "https://www.narita-airport.jp/zh-tc/flight/arr-search/";
+    const airlineUrl = flight.airlineStatusUrl || "";
+    const airlineBtnLabel = flight.airline ? `${flight.airline}官網` : "航空公司官網";
+
+    const depProvider = reg && reg.getProvider ? reg.getProvider(flight.depAirportCode) : null;
+    const arrProvider = reg && reg.getProvider ? reg.getProvider(flight.arrAirportCode) : null;
+    const depBoardUrl =
+      depProvider && typeof depProvider.getBoardUrl === "function"
+        ? depProvider.getBoardUrl("D")
+        : "";
+    const arrBoardUrl =
+      arrProvider && typeof arrProvider.getBoardUrl === "function"
+        ? arrProvider.getBoardUrl("A")
+        : "";
+    const depBoardLabel =
+      (depProvider && depProvider.shortBoardLabel) || `${depDisp.termPrefix}看板`;
+    const arrBoardLabel =
+      (arrProvider && arrProvider.shortBoardLabel) || `${arrDisp.termPrefix}看板`;
+
+    const tierInfo = win && win.tierSummary ? win : evaluateFlightTrackingSchedule(flight, dateCtx);
+    const tierClass =
+      tierInfo.tier === "realtime"
+        ? "realtime"
+        : tierInfo.tier === "intensive"
+        ? "intensive"
+        : "moderate";
 
     return `
       <div class="fids-board">
         <div class="fids-topbar">
           <div class="fids-flight-id">
             <span>✈️ ${escapeHtml(flight.flightCode)}</span>
-            <span class="fids-window-tag">${escapeHtml(win.label)}</span>
+            <span class="fids-window-tag">${escapeHtml(win.label || tierInfo.label)}</span>
           </div>
           <span class="fids-status-badge ${escapeHtml(badgeClass)}">${escapeHtml(badgeText)}</span>
+        </div>
+        <div class="fids-tier-strip ${tierClass}">
+          <span>${escapeHtml(tierInfo.tierSummary || "📡 智慧分級追蹤中")}</span>
+          <span>國際優先 ➔ 機場備援</span>
         </div>
 
         <div class="fids-body">
           <div class="fids-route-row">
             <div class="fids-airport-col">
               <div class="fids-iata">${escapeHtml(flight.depAirportCode)}</div>
-              <div class="fids-city">${flight.depAirportCode === "TPE" ? "台北桃園" : "東京成田"}</div>
+              <div class="fids-city">${escapeHtml(depDisp.city)}</div>
               <div class="fids-time-main ${depMainClass}">預計 ${escapeHtml(estDep)}${depOffsetBadgeHtml}${depMainSampleBadgeHtml}</div>
               ${depCrossDateHtml}
               <div class="fids-time-sched">表訂 ${escapeHtml(schedDep)}${depDemoTagHtml}</div>
@@ -5077,12 +5743,12 @@
               <div class="fids-progress-track">
                 <div class="fids-progress-fill" style="width:${pct}%;"></div>
               </div>
-              <span style="font-size:10px;color:#94a3b8;">${escapeHtml(flight.duration)}${isPurePreview ? "（預覽）" : ""}</span>
+              <span style="font-size:10px;color:#94a3b8;text-align:center;">${escapeHtml(flight.duration)}${isPurePreview ? "（預覽）" : ""}</span>
             </div>
 
             <div class="fids-airport-col right">
               <div class="fids-iata">${escapeHtml(flight.arrAirportCode)}</div>
-              <div class="fids-city">${flight.arrAirportCode === "NRT" ? "東京成田" : "台北桃園"}</div>
+              <div class="fids-city">${escapeHtml(arrDisp.city)}</div>
               <div class="fids-time-main ${arrMainClass}">預計 ${escapeHtml(estArr)}${arrOffsetBadgeHtml}${arrMainSampleBadgeHtml}</div>
               ${arrCrossDateHtml}
               <div class="fids-time-sched">表訂 ${escapeHtml(schedArr)}${arrDemoTagHtml}</div>
@@ -5112,19 +5778,31 @@
           <div class="fids-telemetry-bar">${telemetryLine}</div>
 
           <div class="fids-fallback-links">
-            <span style="font-size:10.5px;color:#94a3b8;">備用外部核對連結：</span>
-            <a class="fids-backup-link google" href="${googleUrl}" target="_blank" rel="noopener noreferrer">
-              🔍 Google 航班狀態
+            <span style="font-size:10.5px;color:#94a3b8;">國際與官方核對連結：</span>
+            <a class="fids-backup-link google" href="${fr24Url}" target="_blank" rel="noopener noreferrer">
+              📡 Flightradar24
             </a>
-            <a class="fids-backup-link" href="${starluxUrl}" target="_blank" rel="noopener noreferrer">
-              ✈️ 星宇官網
+            <a class="fids-backup-link google" href="${flightAwareUrl}" target="_blank" rel="noopener noreferrer">
+              🛫 FlightAware
             </a>
-            <a class="fids-backup-link" href="${tpeBoardUrl}" target="_blank" rel="noopener noreferrer">
-              🏢 桃機看板
+            <a class="fids-backup-link" href="${googleUrl}" target="_blank" rel="noopener noreferrer">
+              🔍 Google 航班
             </a>
-            <a class="fids-backup-link" href="${nrtBoardUrl}" target="_blank" rel="noopener noreferrer">
-              🗾 成田看板
-            </a>
+            ${
+              airlineUrl
+                ? `<a class="fids-backup-link" href="${escapeHtml(airlineUrl)}" target="_blank" rel="noopener noreferrer">✈️ ${escapeHtml(airlineBtnLabel)}</a>`
+                : ""
+            }
+            ${
+              depBoardUrl
+                ? `<a class="fids-backup-link" href="${escapeHtml(depBoardUrl)}" target="_blank" rel="noopener noreferrer">🏢 ${escapeHtml(depBoardLabel)}</a>`
+                : ""
+            }
+            ${
+              arrBoardUrl && arrBoardUrl !== depBoardUrl
+                ? `<a class="fids-backup-link" href="${escapeHtml(arrBoardUrl)}" target="_blank" rel="noopener noreferrer">🗾 ${escapeHtml(arrBoardLabel)}</a>`
+                : ""
+            }
           </div>
 
           <div class="fids-footer">
@@ -5141,7 +5819,7 @@
     rootEl.querySelectorAll("[data-refresh-fids]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        refreshAllLiveFlightStatuses();
+        refreshAllLiveFlightStatuses({ forceAll: btn.getAttribute("data-refresh-fids") === "force" });
       });
     });
   }
@@ -5151,11 +5829,11 @@
     if (!banner) return;
 
     const dateCtx = getCurrentDateContext();
-    const activeFlights = (DATA.tripInfo.flights || []).filter(
-      (f) => getFlightWindowStatus(f, dateCtx.isoDate).active
-    );
+    const activeEntries = (DATA.tripInfo.flights || [])
+      .map((f) => ({ flight: f, win: evaluateFlightTrackingSchedule(f, dateCtx) }))
+      .filter((item) => item.win.active);
 
-    if (activeFlights.length === 0) {
+    if (activeEntries.length === 0) {
       banner.classList.add("hidden");
       banner.innerHTML = "";
       return;
@@ -5164,7 +5842,7 @@
     banner.classList.remove("hidden");
 
     if (state.bannerCollapsed) {
-      const codes = activeFlights.map((f) => f.flightCode).join(" / ");
+      const codes = activeEntries.map((item) => item.flight.flightCode).join(" / ");
       banner.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;background:#0f172a;color:#fff;padding:7px 12px;border-radius:10px;">
           <span style="font-size:12px;font-weight:700;"><span class="header-live-dot"></span> ✈️ ${escapeHtml(codes)} 即時航班狀態看板</span>
@@ -5178,16 +5856,24 @@
       return;
     }
 
-    const boardsHtml = activeFlights
-      .map((f) => {
-        const win = getFlightWindowStatus(f, dateCtx.isoDate);
-        return buildOnScreenFidsBoardHtml(f, win, dateCtx);
-      })
+    const bestTier = activeEntries.reduce(
+      (acc, cur) => (cur.win.tierRank < acc.tierRank ? cur.win : acc),
+      activeEntries[0].win
+    );
+    const cadenceLabel =
+      bestTier.tier === "realtime"
+        ? "即時追蹤：每 1 分鐘自動更新"
+        : bestTier.tier === "intensive"
+        ? "密集追蹤：每 5 分鐘自動更新"
+        : "適度追蹤：每 20 分鐘自動更新";
+
+    const boardsHtml = activeEntries
+      .map((item) => buildOnScreenFidsBoardHtml(item.flight, item.win, dateCtx))
       .join("");
 
     banner.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;padding:0 2px;">
-        <span style="font-size:11.5px;font-weight:800;color:#1e3a8a;">📡 即時航班動態（每 60 秒自動刷新）</span>
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;margin-bottom:4px;padding:0 2px;">
+        <span style="font-size:11.5px;font-weight:800;color:#1e3a8a;">📡 航班動態（${escapeHtml(cadenceLabel)}）</span>
         <button type="button" class="fit-btn" id="collapseFlightBannerBtn">▲ 收合看板</button>
       </div>
       ${boardsHtml}
@@ -5391,7 +6077,11 @@
     const leaderCfg = (info && info.leader) || {};
     const unlocked = state.leaderUnlockedData;
     const isUnlocked = Boolean(unlocked && unlocked.officialMeetBaseUrl);
-    const titleHtml = `<h3>📘 <span style="user-select:all;">26jtd19jxs</span>官方說明會與完整行程資訊</h3>`;
+    const groupCodePrefix =
+      info && info.groupCode
+        ? `<span style="user-select:all;">${escapeHtml(info.groupCode)}</span>`
+        : "";
+    const titleHtml = `<h3>📘 ${groupCodePrefix}官方說明會與完整行程資訊</h3>`;
 
     if (isUnlocked) {
       const initialOfficialUrl = buildOfficialLionTravelUrl(new Date(), unlocked.officialMeetBaseUrl);
@@ -5642,26 +6332,46 @@
     const hadInputFocus = Boolean(prevInputEl && document.activeElement === prevInputEl);
     const prevDraftPwd = prevInputEl ? prevInputEl.value : null;
 
-    const flightsHtml = info.flights
+    const airlineNames = Array.from(
+      new Set((info.flights || []).map((f) => f && f.airline).filter(Boolean))
+    );
+    const flightsHeading =
+      airlineNames.length > 0 ? `✈️ 航班參考（${airlineNames.join("／")}）` : "✈️ 航班參考";
+
+    const flightsHtml = (info.flights || [])
       .map((f) => {
-        const win = getFlightWindowStatus(f, dateCtx.isoDate);
+        const win = evaluateFlightTrackingSchedule(f, dateCtx);
+        const manualLive = state.liveFlightData[f.id];
 
         let liveStatusSection = "";
-        if (win.active) {
+        if (win.active || (manualLive && manualLive.manualLoaded)) {
           liveStatusSection = buildOnScreenFidsBoardHtml(f, win, dateCtx);
         } else {
-          const winRange = Array.isArray(f.statusWindow)
-            ? `${f.statusWindow[0]} ～ ${f.statusWindow[f.statusWindow.length - 1]}`
-            : f.flightDate;
+          const fr24Link = `https://www.flightradar24.com/data/flights/${encodeURIComponent(
+            String(f.flightCode || "").toLowerCase()
+          )}`;
+          const faLink = `https://www.flightaware.com/live/flight/${encodeURIComponent(
+            f.icaoCallsign || f.flightCode || ""
+          )}`;
           const googleUrl = getGoogleFlightStatusUrl(f);
           liveStatusSection = `
             <div class="flight-inactive-note">
-              ⏳ 畫面即時航班狀態看板將於<strong>航班前一天、當天、後一天（${escapeHtml(
-                winRange
-              )}）</strong>自動開啟顯示。<br/>
-              <a href="${googleUrl}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:none;">
-                🔍 備用：前往 Google 查看 ${escapeHtml(f.flightCode)} 航班資訊 ➔
-              </a>
+              ${escapeHtml(win.tierSummary || "⏳ 非自動追蹤時段")}<br/>
+              <span style="font-size:11px;color:#475569;">
+                追蹤規則：起飛前 12~5h 適度追蹤 ➔ 前 5~2h 密集追蹤 ➔ 前 2h～降落後 1h 即時追蹤 ➔ 降落後 1~3h 密集追蹤 ➔ 降落後 3~12h 適度追蹤。
+              </span>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center;">
+                <button type="button" class="fit-btn" data-refresh-fids="force">🔄 手動查詢即時動態</button>
+                <a href="${fr24Link}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:none;">
+                  📡 Flightradar24
+                </a>
+                <a href="${faLink}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:none;">
+                  🛫 FlightAware
+                </a>
+                <a href="${googleUrl}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:600;text-decoration:none;">
+                  🔍 Google 航班
+                </a>
+              </div>
             </div>
           `;
         }
@@ -5680,6 +6390,21 @@
       })
       .join("");
 
+    const tipsList =
+      Array.isArray(info.tips) && info.tips.length > 0
+        ? info.tips
+        : [
+            "自 2026/4/8 起民航局規定每人限隨身攜帶最多 2 顆行動電源（禁止託運），且航程中全程禁止使用與充電。"
+          ];
+    const tipsSectionHtml = `
+      <div class="info-card">
+        <h3>${escapeHtml(info.tipsTitle || "💡 旅途與搭機貼心須知")}</h3>
+        <ul style="padding-left:18px;">
+          ${tipsList.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}
+        </ul>
+      </div>
+    `;
+
     body.innerHTML = `
       <div class="info-card official-link-card" id="officialLinkCard">
         ${buildOfficialLinkCardInnerHtml(info)}
@@ -5694,19 +6419,11 @@
       </div>
 
       <div class="info-card">
-        <h3>✈️ 航班參考（星宇航空）</h3>
+        <h3>${escapeHtml(flightsHeading)}</h3>
         ${flightsHtml}
       </div>
 
-      <div class="info-card">
-        <h3>♨️ 日本泡溫泉貼心須知</h3>
-        <ul style="padding-left:18px;">
-          <li>入池前請先在座位淋浴區將身體洗淨，全裸入湯（毛巾請勿浸入溫泉池內）。</li>
-          <li>空腹、剛用完餐或飲酒後請勿立即泡湯；單次浸泡建議以 15 分鐘內為宜。</li>
-          <li>有刺青／紋身者依日本大眾浴場規定通常無法進入大浴場。</li>
-          <li>自 2026/4/8 起民航局規定每人限隨身攜帶最多 2 顆行動電源（禁止託運），且航程中全程禁止使用與充電。</li>
-        </ul>
-      </div>
+      ${tipsSectionHtml}
     `;
 
     bindProtectedModalActions({
@@ -5792,23 +6509,65 @@
       }
     });
 
-    // Menu hide / open toggles (Pure Map Mode)
+    // View Mode Toggles (Desktop Header + Mobile Bottom 3-Mode Switcher)
     const handleToggleMenu = () => {
-      setMenuHidden(!state.menuHidden);
+      setWorkspaceViewMode(state.viewMode === "map" ? "split" : "map");
     };
     document.getElementById("toggleMenuHeaderBtn").addEventListener("click", handleToggleMenu);
     document.getElementById("toggleMenuMapBtn").addEventListener("click", handleToggleMenu);
     document.getElementById("hideMenuSidebarBtn").addEventListener("click", () => {
-      setMenuHidden(true);
+      setWorkspaceViewMode("map");
     });
 
-    // Mobile expand/collapse map toggle
+    const fullItinHeaderBtn = document.getElementById("toggleFullItineraryHeaderBtn");
+    if (fullItinHeaderBtn) {
+      fullItinHeaderBtn.addEventListener("click", () => {
+        setWorkspaceViewMode(state.viewMode === "itinerary" ? "split" : "itinerary");
+      });
+    }
+
+    document.getElementById("mobileModeItineraryBtn").addEventListener("click", () => {
+      setWorkspaceViewMode("itinerary");
+    });
+    document.getElementById("mobileModeSplitBtn").addEventListener("click", () => {
+      setWorkspaceViewMode("split");
+    });
+    document.getElementById("mobileModeMapBtn").addEventListener("click", () => {
+      setWorkspaceViewMode("map");
+    });
+
+    const toggleFiltersBtn = document.getElementById("toggleFiltersMobileBtn");
+    if (toggleFiltersBtn) {
+      toggleFiltersBtn.addEventListener("click", () => {
+        setMobileFiltersCollapsed(!state.mobileFiltersCollapsed);
+      });
+    }
+
+    // Mobile expand/collapse map toggle (legacy fallback button)
     document.getElementById("mobileExpandMapBtn").addEventListener("click", (e) => {
       const ws = document.getElementById("mainWorkspace");
       const expanded = ws.classList.toggle("map-expanded");
       e.currentTarget.textContent = expanded ? "📋 展開清單" : "🗺️ 放大地圖";
       setTimeout(() => map.invalidateSize(), 240);
     });
+
+    // 點擊地圖定位或概覽按鈕時，若目前處於全行程隱藏地圖模式，自動切至圖＋行程以顯示地圖結果
+    ["locateMeHeaderBtn", "selectedDateOverviewBtn", "japanOverviewBtn", "fitDayBoundsBtn"].forEach(
+      (btnId) => {
+        const el = document.getElementById(btnId);
+        if (el) {
+          el.addEventListener(
+            "click",
+            () => {
+              if (state.viewMode === "itinerary") {
+                setWorkspaceViewMode("split");
+              }
+            },
+            true
+          );
+        }
+      }
+    );
 
     // Trip Info Modal (每次開啟時即時依當下日期與時間重新渲染航班狀態與動態連結)
     const modal = document.getElementById("tripInfoModal");
@@ -5920,11 +6679,43 @@
     }
   }
 
+  function applyUniversalTripBranding() {
+    const info = DATA.tripInfo || {};
+    const brandIcon = info.brandIcon || "🗾";
+    const logoEl = document.getElementById("headerBrandLogo");
+    const titleEl = document.getElementById("headerBrandTitle");
+    const datesEl = document.getElementById("headerBrandDates");
+    const fullOverviewBtn = document.getElementById("japanOverviewBtn");
+
+    if (logoEl) logoEl.textContent = brandIcon;
+    if (titleEl && (info.headerTitle || info.title)) {
+      titleEl.textContent = info.headerTitle || info.title;
+    }
+    if (datesEl && info.dateRange) {
+      datesEl.textContent = info.dateRange;
+    }
+    if (info.headerTitle || info.title) {
+      document.title = info.headerTitle || info.title;
+    }
+    if (fullOverviewBtn) {
+      const destRegion = info.destinationRegionName || "全區";
+      fullOverviewBtn.textContent = `${brandIcon} ${destRegion}行程全覽`;
+      fullOverviewBtn.title = `切換至「全部行程 ${DATA.days.length}天總覽」與「全部」並縮放顯示${destRegion}全行程範圍`;
+    }
+  }
+
   function init() {
+    applyUniversalTripBranding();
     applyUnifiedBrandFavicon();
     loadCachedWalkRoutes();
     loadCachedWeather();
     detectInitialDayOnEntry();
+
+    // 手機外出使用以「📖 全行程」為主（預設滿版清晰呈現每日行程、天氣、飯店周邊超商與航班）；桌面寬螢幕預設「🧭 圖＋行程」分屏
+    const preferMobileItinerary =
+      typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth <= 860;
+    setWorkspaceViewMode(preferMobileItinerary ? "itinerary" : "split");
+
     initMarkers();
     renderDayTabs();
     renderDaySummary();
@@ -5934,14 +6725,13 @@
     updateHeaderFlightBadge();
     renderTripInfoModal();
     refreshMapMarkers();
-    fitVisibleJapanBounds();
+    if (!preferMobileItinerary) {
+      fitVisibleJapanBounds();
+    }
     bindEvents();
 
-    // 若處於航班前一天、當天、後一天，立即在畫面上載入即時航班狀態看板，並每 60 秒自動刷新
+    // 依「起飛前 12h ～ 降落後 12h」五階段智慧排程自動載入與動態調整更新頻率（1分／5分／20分／待命停止）
     refreshAllLiveFlightStatuses();
-    state.flightRefreshTimerId = setInterval(() => {
-      refreshAllLiveFlightStatuses();
-    }, 60000);
 
     // 載入全部飯店與景點當日當地最新天氣預報（Open-Meteo JMA + ECMWF），並每 15 分鐘自動更新
     fetchAllSpotsAndHotelsWeather(false);
@@ -5957,7 +6747,7 @@
       }
     }
 
-    // 啟動每 60 秒自動更新定位（初次載入不強制把地圖從日本拉回台灣，保留日本行程視野）
+    // 啟動每 60 秒自動更新定位（僅更新座標與距離，除非開啟🎯視角跟隨定位，否則絕不拉動地圖視角）
     startLocationTracking({ flyToUser: false });
 
     // 背景溫和預先載入各飯店至周邊超商／超市的真實地圖步行路徑與步行時間
